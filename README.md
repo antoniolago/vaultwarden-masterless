@@ -5,7 +5,7 @@
 </div>
 
 **Vaultwarden without a master password.** Users log in through SSO; their vault
-encryption keys live server-side, so there is no master password, only your SSO.
+encryption keys live server-side, so there is no master password, only your SSO (and MFA, which is more important without a master password than ever).
 
 > [!WARNING]
 > **Experimental — evaluation and test instances only.** The server holds the
