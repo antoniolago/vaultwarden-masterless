@@ -2,18 +2,15 @@
 
 # Vaultwarden Masterless
 
-[![Forgejo](https://img.shields.io/badge/forgejo-%23FB923C.svg?style=for-the-badge&logo=forgejo&logoColor=white)](https://git.lag0.com.br/antoniolago/vaultwarden-masterless)
-
 </div>
 
 **Vaultwarden without a master password.** Users log in through SSO; their vault
-encryption keys live server-side, so there is no master password to remember —
-or to have at all.
+encryption keys live server-side, so there is no master password, only your SSO.
 
 > [!WARNING]
 > **Experimental — evaluation and test instances only.** The server holds the
-> keys: lose its data volume and RSA keys and the vault is unrecoverable. Both
-> sides of the patched API are owned by others (Vaultwarden releases, Bitwarden
+> keys: lose its data volume and RSA keys and the vault is unrecoverable, the opposite is true, whoever got access to the vw data and keys can decrypt any secret in the vault.
+> Both sides of the patched API are owned by others (Vaultwarden releases, Bitwarden
 > clients), so pin versions and check `/version`.
 > Read [docs/EXPERIMENTAL.md](./docs/EXPERIMENTAL.md) before anything else.
 
@@ -22,7 +19,7 @@ or to have at all.
 <sub>Recorded from the real stack by [`e2e-tests/record-login-gif.sh`](./e2e-tests/record-login-gif.sh)
 (Keycloak + Vaultwarden + this proxy, `SSO_ONLY=true`). The last beat drops the
 app session and keeps the IdP one, then reloads: re-authentication is the redirect
-you see, still with nothing typed. Re-run it any time; the GIF is regenerated.</sub>
+you see, still with nothing typed.</sub>
 
 ## How it works
 
@@ -37,8 +34,8 @@ Vaultwarden**. It patches the responses that decide how a client unlocks a vault
 
 ```
  ┌─────────────┐                ┌──────────────────────┐               ┌──────────────┐
- │   Clients   │──all traffic──▶│  vaultwarden-        │──proxy───────▶│  Vaultwarden  │
- │ (web/apps)  │◀──patched──────│  masterless          │◀──────────────│  (unmodified) │
+ │   Clients   │──all traffic──▶│  vaultwarden-        │──proxy──────▶│  Vaultwarden │
+ │ (web/apps)  │◀──patched──────│  masterless          │◀─────────────│ (unmodified) │
  └─────────────┘    JSON        │                      │               └──────┬───────┘
                                 │  /user-keys ● local  │                      │
                                 │  /alive     ● local  │                   SSO via
