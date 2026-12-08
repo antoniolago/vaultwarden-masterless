@@ -240,30 +240,34 @@ request is never POSTed) — measured, documented in `nightly.yml`.
 
 `.github/workflows/ci-cd.yml` runs on the **public GitHub repo** and publishes to **GHCR**
 instead. It is a mirror for publishing, not the place where the work happens: keep the gates
-identical when you change one, but do not expect GitHub to be ahead of Forgejo.
+identical when you change one, but do not expect GitHub to be ahead of Forgejo. It also carries
+an **optional** `docker-publish-harbor` job (`needs: [docker-publish]`) that copies the manifest
+lists GHCR already published into `harbor.lag0.com.br/library`: it only runs when the repository
+sets the `HARBOR_ENABLED` Actions variable to `true` and provides the `HARBOR_USERNAME` /
+`HARBOR_PASSWORD` secrets, and it never runs on a pull request.
 
 ### Registry layout (do not mix these up)
 
-Two registries are in play: the maintainer's **Harbor** (what this repo's CI publishes to and
-what `lag0-fleet-manifests` pins) and the public **GHCR** mirror (what a published GitHub copy
-publishes to).
+Everything the documentation points at lives on the public **GHCR**:
 
-| Artifact | Harbor project | Example |
-|---|---|---|
-| Helm chart | `charts` | `oci://harbor.lag0.com.br/charts/vaultwarden-masterless` |
-| Container image | `library` | `harbor.lag0.com.br/library/vaultwarden-masterless:<tag>` |
+| Artifact | Reference |
+|---|---|
+| Helm chart | `oci://ghcr.io/antoniolago/charts/vaultwarden-masterless` |
+| Container image | `ghcr.io/antoniolago/vaultwarden-masterless:<tag>` |
 
-Deployments consume the chart from `charts` and the image from `library`.
-Pushing a chart to `library` (or an image to `charts`) breaks that contract.
+The chart's `image.repository` defaults to that GHCR path, so a plain `helm install` needs no
+registry override. The maintainer's private Harbor holds copies pushed by the Forgejo run (and
+by `docker-publish-harbor` when enabled); mirrors are the only thing Harbor is for — docs,
+examples and chart defaults name GHCR.
 
 Image tags: `main` (rolling tip of the default branch), `sha-<8 chars>` (pins a commit) and, for
 a release, the bare version plus `latest`. `vaultwarden-masterless:0.5.0` and
-`ghcr.io/.../charts/vaultwarden-masterless:0.5.0` are the same release.
+`charts/vaultwarden-masterless:0.5.0` are the same release in their two GHCR packages.
 
 ## Helm Chart
 
-Published to `oci://harbor.lag0.com.br/charts/vaultwarden-masterless` (chart) with
-the image in `harbor.lag0.com.br/library/vaultwarden-masterless`. Supports:
+Published to `oci://ghcr.io/antoniolago/charts/vaultwarden-masterless` (chart) with
+the image in `ghcr.io/antoniolago/vaultwarden-masterless`. Supports:
 
 - **Standalone mode**: Deploy masterless alongside an existing VW
 - **Bundled VW** (`vaultwarden.enabled: true`): Auto-deploys stock VW, generates RSA keys, wires SSO config
@@ -278,7 +282,7 @@ The demo environment is deployed via Flux CD in the `lag0-fleet-manifests` repo:
 ```
 lag0-fleet-manifests/
 └── vaultwarden-masterless-demo-ton/
-    ├── helm.yaml              # HelmRelease: chart from Harbor OCI registry
+    ├── helm.yaml              # HelmRelease: chart from the GHCR OCI registry
     ├── kustomization.yaml     # Flux kustomization
     ├── virtualservices.yaml   # Istio VirtualServices (proxy + keycloak)
     ├── ingress-ts.yaml        # Tailscale LoadBalancer services
@@ -289,8 +293,8 @@ lag0-fleet-manifests/
 - **Ingress**: Istio gateway → masterless service:8484
 - **DNS**: `vaultwarden-masterless-demo.lag0.com.br` (masterless), `vaultwarden-masterless-demo-kc.lag0.com.br` (keycloak)
 - **Secrets**: `vaultwarden-masterless-secrets` and `vaultwarden-masterless-demo-keycloak-secrets` (external)
-- **Image**: Harbor mirror `harbor.lag0.com.br/library/vaultwarden-masterless`
-- **Chart**: OCI from `harbor.lag0.com.br/charts`
+- **Image**: `ghcr.io/antoniolago/vaultwarden-masterless`
+- **Chart**: OCI from `ghcr.io/antoniolago/charts`
 
 Vaultwarden itself for the main environment is in `lag0-fleet-manifests/vaultwarden-ton/`.
 
