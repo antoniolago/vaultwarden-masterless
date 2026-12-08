@@ -28,6 +28,9 @@ src/
 ├── errors.rs     # AppError enum + actix ResponseError impl
 ├── models.rs     # Data structures (StoredKeyEntry, payloads, AuthenticatedUser)
 ├── proxy.rs      # Reverse proxy + API response patching (the core logic)
+├── autologin.rs  # Auto-SSO entry: redirect decision, marker/session cookies
+├── provisioning.rs # Group -> org/group/collection reconciler (+ akey wrapping)
+├── vwdb.rs       # Vaultwarden database access (SQLite + PostgreSQL)
 └── lib.rs        # Re-exports all modules for integration tests
 
 tests/
@@ -103,6 +106,26 @@ TypeError: can't access property "length", e is null
     decapsulate_key_unsigned bitwarden_wasm_internal_bg.js
 ```
 Using `status: 1` (Accepted) tells the client no org key exists yet, skipping decryption.
+
+### Auto-SSO entry (autologin.rs)
+
+`GET /` with `Accept: text/html` is redirected to the web vault's own
+`/#/sso?identifier=<AUTO_SSO_IDENTIFIER>` route, which submits the SSO form
+itself. The proxy never touches the PKCE pair or the client's storage. A marker
+cookie makes it one attempt per browser session; a successful token exchange sets
+the session cookie that stops further redirects. Config: `AUTO_SSO_ENABLED`,
+`AUTO_SSO_IDENTIFIER`.
+
+### Group provisioning (provisioning.rs + vwdb.rs)
+
+On `/api/sync` (throttled, bounded, non-blocking) the reconciler reads the user's
+IdP groups, then makes sure Vaultwarden has the configured organisation, groups,
+collection permissions and a confirmed membership whose `akey` is the
+organisation key wrapped for the user's public key. It writes Vaultwarden's own
+tables because no HTTP API can create an org or confirm a member. The org key is
+sealed with the same wrapping secret as user keys. Config: `PROVISIONING_CONFIG`.
+Vaultwarden must run with `ORG_GROUPS_ENABLED=true` for group-granted collections
+to be served. See `docs/AUTO_SSO_AND_GROUP_PROVISIONING.md`.
 
 ### Encryption Layers (crypto.rs)
 
@@ -189,46 +212,58 @@ cd e2e-tests && ./run-e2e-tests.sh
 
 ## CI/CD Pipeline
 
-Two workflows run the same gates against the same code; they differ only in where the
-artifacts land.
+Forgejo (`.forgejo/workflows/`) is the source of truth, and it is three workflows because
+the two things they do have different failure budgets:
 
-Forgejo (`.forgejo/workflows/ci-cd.yml`) — publishes to the maintainer's Harbor mirror:
-1. **tests** — `cargo test --all`
-2. **smoke** — browserless end-to-end check of the passwordless flow (**release gate**)
-3. **e2e-tests** — Playwright with Firefox, Docker compose stack (2 shards), signal only
-4. **vw-compat** — nightly E2E matrix over the Vaultwarden versions in COMPATIBILITY.md
-5. **docker-publish** — image to Harbor `library` (`needs: [tests, smoke]`)
-6. **helm-publish** — chart to Harbor `charts`
+**`ci.yml`** — the merge gate, on `push: main` and every pull request:
+1. **tests** — `cargo test --all` (lib + integration + `tests/auto_sso.rs` + `tests/provisioning_sqlite.rs`)
+2. **smoke** — browserless end-to-end check of the passwordless flow (prevalidate → authorize
+   → Keycloak → token exchange → `/api/sync`); the release gate that also works on this runner
 
-`.github/workflows/ci-cd.yml` runs on the **public GitHub repo**
-(`antoniolago/vaultwarden-masterless`) and publishes to **GHCR** instead: same `unit-tests`
-+ `smoke` gates, multi-arch image build, `docker-publish` (`needs: [docker-build, smoke]`),
-`helm-lint` and `helm-publish`; the Playwright suites and the nightly `vw-compat` matrix run
-as signals. Keep the two in step when a gate changes.
+**`nightly.yml`** — `schedule` (06:00) and `workflow_dispatch`; signals only, never a gate:
+3. **e2e-tests** — Playwright with Firefox over the compose stack, both project groups run
+   sequentially in one job
+4. **vw-compat** — the same suites against every Vaultwarden version in `COMPATIBILITY.md`,
+   also in one job, versions in a loop
+
+Both run their variants inside a single job on purpose: every container in the stack uses host
+networking on fixed ports (:18000 Vaultwarden, :18443 masterless, :18080 Keycloak), so two
+shards or two matrix legs in flight recreate each other's containers. The Playwright suites
+never gate anything because this runner's browser cannot complete the SSO hand-off (the token
+request is never POSTed) — measured, documented in `nightly.yml`.
+
+**`publish.yml`** — `push: main`, `push: tags v*`, `workflow_dispatch` (takes a `version`):
+5. **docker-publish** — build, then push `sha-<8>` always, plus `main` on a main push, plus
+   `<version>` and `latest` when a version is resolved
+6. **helm-publish** — `helm lint` always; package with `--version`/`--app-version` **from the
+   release** and push to Harbor only when there is a version
+
+`.github/workflows/ci-cd.yml` runs on the **public GitHub repo** and publishes to **GHCR**
+instead. It is a mirror for publishing, not the place where the work happens: keep the gates
+identical when you change one, but do not expect GitHub to be ahead of Forgejo.
 
 ### Registry layout (do not mix these up)
 
-Two registries are in play — the **public** one (GHCR, what the chart defaults to and what
-the README tells users) and the maintainer's private mirror (Harbor, what the
-`lag0-fleet-manifests` HelmReleases pin explicitly):
+Two registries are in play: the maintainer's **Harbor** (what this repo's CI publishes to and
+what `lag0-fleet-manifests` pins) and the public **GHCR** mirror (what a published GitHub copy
+publishes to).
 
-| Artifact | Public (GHCR) | Maintainer mirror (Harbor) |
+| Artifact | Harbor project | Example |
 |---|---|---|
-| Helm chart | `oci://ghcr.io/antoniolago/charts/vaultwarden-masterless` | `oci://harbor.lag0.com.br/charts/vaultwarden-masterless` |
-| Container image | `ghcr.io/antoniolago/vaultwarden-masterless:<tag>` | `harbor.lag0.com.br/library/vaultwarden-masterless:<tag>` |
+| Helm chart | `charts` | `oci://harbor.lag0.com.br/charts/vaultwarden-masterless` |
+| Container image | `library` | `harbor.lag0.com.br/library/vaultwarden-masterless:<tag>` |
 
-Harbor's `charts` project holds charts and `library` holds images; pushing a chart to
-`library` (or an image to `charts`) breaks that contract.
+Deployments consume the chart from `charts` and the image from `library`.
+Pushing a chart to `library` (or an image to `charts`) breaks that contract.
 
-Image tags: CI pushes `main` (rolling, the default-branch tip) and `sha-<8 chars>` (pins a
-commit). There is **no tag equal to the crate version** — do not leave `image.tag` empty,
-or the chart would try to pull `appVersion` and fail.
+Image tags: `main` (rolling tip of the default branch), `sha-<8 chars>` (pins a commit) and, for
+a release, the bare version plus `latest`. `vaultwarden-masterless:0.5.0` and
+`ghcr.io/.../charts/vaultwarden-masterless:0.5.0` are the same release.
 
 ## Helm Chart
 
-Published to `oci://ghcr.io/antoniolago/charts/vaultwarden-masterless` (public) and
-mirrored to Harbor (chart) with the image in `ghcr.io/antoniolago/vaultwarden-masterless`.
-Supports:
+Published to `oci://harbor.lag0.com.br/charts/vaultwarden-masterless` (chart) with
+the image in `harbor.lag0.com.br/library/vaultwarden-masterless`. Supports:
 
 - **Standalone mode**: Deploy masterless alongside an existing VW
 - **Bundled VW** (`vaultwarden.enabled: true`): Auto-deploys stock VW, generates RSA keys, wires SSO config

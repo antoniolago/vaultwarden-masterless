@@ -57,6 +57,17 @@ fn build_app_state(
     app_private_pem: &str,
     app_public_pem: &str,
 ) -> web::Data<AppState> {
+    build_app_state_for_vw("https://vw.test.local", vw_dec_key, app_private_pem, app_public_pem)
+}
+
+/// Same state, but pointing the proxy at a specific upstream — used by the tests
+/// that need a real (stub) Vaultwarden rather than an unreachable hostname.
+fn build_app_state_for_vw(
+    vaultwarden_url: &str,
+    vw_dec_key: jsonwebtoken::DecodingKey,
+    app_private_pem: &str,
+    app_public_pem: &str,
+) -> web::Data<AppState> {
     let db = Database::open(":memory:").unwrap();
     let crypto = VaultKeyManager::new(app_private_pem, app_public_pem).unwrap();
     crypto.bootstrap_wrapping_key(&db).unwrap();
@@ -64,7 +75,7 @@ fn build_app_state(
     let config = Config {
         host: "127.0.0.1".to_string(),
         port: 8484,
-        vaultwarden_url: "https://vw.test.local".to_string(),
+        vaultwarden_url: vaultwarden_url.to_string(),
         vaultwarden_rsa_public_key_file: String::new(),
         database_path: ":memory:".to_string(),
         rsa_private_key_file: String::new(),
@@ -79,12 +90,15 @@ fn build_app_state(
         synthetic_org_name: "Vaultwarden Masterless".to_string(),
         synthetic_org_identifier: "vaultwarden-masterless".to_string(),
         build_sha: String::new(),
-        compat_vw_version: "1.37.3".to_string(),
+        compat_vw_version: "1.37.5".to_string(),
         compat_kc_version: "26.3.4".to_string(),
         compat_clients: r#"{"web":"2024.x - 2026.x","desktop":"2024.x - 2026.x","browser_extension":"2024.x - 2026.x","mobile":"untested"}"#.to_string(),
         compat_last_tested: "2026-09-18".to_string(),
-        compat_status_url: "https://github.com/antoniolago/vaultwarden-masterless/blob/main/COMPATIBILITY.md".to_string(),
-    };
+        compat_status_url: "https://git.lag0.com.br/antoniolago/vaultwarden-masterless/blob/main/COMPATIBILITY.md".to_string(),
+        allow_key_replacement: false,
+        auto_sso_enabled: false,
+        auto_sso_identifier: "vaultwarden".to_string(),
+        provisioning: None,    };
 
     web::Data::new(AppState {
         db: Arc::new(db),
@@ -94,6 +108,7 @@ fn build_app_state(
         http_client: reqwest::Client::new(),
         sso_cookies: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         vw_version: tokio::sync::Mutex::new(None),
+        provisioning: None,
     })
 }
 
@@ -142,17 +157,17 @@ async fn test_version_reports_tested_and_detected_vaultwarden() {
 
     let body: serde_json::Value = test::read_body_json(resp).await;
     assert_eq!(body["alive"], true);
-    assert_eq!(body["compatibility"]["vaultwarden"], "1.37.3");
+    assert_eq!(body["compatibility"]["vaultwarden"], "1.37.5");
     assert!(body["compatibility"]["vaultwarden_detected"].is_null());
     assert_eq!(body["compatibility"]["status"], "unreachable");
     assert!(body["compatibility"]["status_url"].is_string());
 
     // A detected version flips the verdict instead of passing silently
-    *state.vw_version.lock().await = Some("1.37.4".to_string());
+    *state.vw_version.lock().await = Some("1.38.0".to_string());
     let req = test::TestRequest::get().uri("/version").to_request();
     let resp = test::call_service(&app, req).await;
     let body: serde_json::Value = test::read_body_json(resp).await;
-    assert_eq!(body["compatibility"]["vaultwarden_detected"], "1.37.4");
+    assert_eq!(body["compatibility"]["vaultwarden_detected"], "1.38.0");
     assert_eq!(body["compatibility"]["status"], "newer");
 }
 
@@ -526,9 +541,15 @@ async fn test_post_different_key_preserves_original() {
         .set_json(serde_json::json!({ "Key": &key_b }))
         .to_request();
     let resp = test::call_service(&app, req).await;
-    assert_eq!(resp.status(), 200, "Second POST (re-login) should succeed");
-    let body: serde_json::Value = test::read_body_json(resp).await;
-    assert_eq!(body["Key"], key_a, "Re-login POST must return original key (key_a), not new key (key_b)");
+    // Not 200-with-the-old-key: answering "ok" while keeping a different key
+    // leaves the client convinced it enrolled key_b, encrypting everything new
+    // with it — which is precisely how a vault ends up half unreadable. The
+    // conflict is reported instead.
+    assert_eq!(
+        resp.status(),
+        409,
+        "Re-login POST with a different key must be refused, not silently ignored"
+    );
 
     // Ensure GET still returns original key_a
     let req = test::TestRequest::get()
@@ -541,14 +562,12 @@ async fn test_post_different_key_preserves_original() {
 }
 
 #[actix_web::test]
-async fn test_re_enrollment_overwrites_stored_key() {
-    // Verifies that when UK_enc is missing from app_data (simulating the scenario
-    // after the backfill fix), a POST /user-keys with a different key OVERWRITES
-    // the stored key instead of returning the original.
-    //
-    // This is the POSITIVE control for test_post_different_key_preserves_original:
-    // - That test seeds UK_enc → overwrite blocked → original preserved
-    // - This test does NOT seed UK_enc → overwrite allowed → new key stored
+async fn test_re_enrollment_with_a_different_key_is_refused() {
+    // A different key arriving for an account that already has one is the exact
+    // shape of an accident: a second client, or a login that generates a fresh
+    // key. The stored key encrypts everything the account saved, so the proxy
+    // refuses instead of overwriting — replacing it silently would leave the
+    // vault undecryptable (observed in production before this guard).
     let (_, _, vw_enc, vw_dec) = test_keys();
     let (app_priv, app_pub, _, _) = test_keys();
     let state = build_app_state(vw_dec, &app_priv, &app_pub);
@@ -563,7 +582,7 @@ async fn test_re_enrollment_overwrites_stored_key() {
     let key_v1 = B64.encode(b"original-enrollment-key-v1");
     let key_v2 = B64.encode(b"re-enrollment-key-v2");
 
-    // Step 1: Enroll with key_v1
+    // Step 1: enroll with key_v1
     let req = test::TestRequest::post()
         .uri("/user-keys")
         .insert_header(("Authorization", format!("Bearer {token}")))
@@ -572,29 +591,20 @@ async fn test_re_enrollment_overwrites_stored_key() {
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), 200, "First enrollment should succeed");
 
-    // Step 2: Verify UK_enc is NOT in app_data (key difference from
-    // test_post_different_key_preserves_original which seeds UK_enc)
-    let uk_enc = state.db.get_user_encrypted_key(&user_id).unwrap();
-    assert!(
-        uk_enc.is_none(),
-        "UK_enc must not be present — simulating missing app_data after backfill fix"
-    );
-
-    // Step 3: POST key_v2 (re-enrollment) — overwrite since UK_enc is missing
+    // Step 2: a DIFFERENT key is refused
     let req = test::TestRequest::post()
         .uri("/user-keys")
         .insert_header(("Authorization", format!("Bearer {token}")))
         .set_json(serde_json::json!({ "Key": &key_v2 }))
         .to_request();
     let resp = test::call_service(&app, req).await;
-    assert_eq!(resp.status(), 200, "Re-enrollment POST should succeed");
-    let body: serde_json::Value = test::read_body_json(resp).await;
     assert_eq!(
-        body["Key"], key_v2,
-        "Re-enrollment POST must return the NEW key (key_v2), proving overwrite happened"
+        resp.status(),
+        409,
+        "A different key must be refused, not silently overwrite the stored one"
     );
 
-    // Step 4: Verify GET returns key_v2
+    // Step 3: the original key is untouched
     let req = test::TestRequest::get()
         .uri("/user-keys")
         .insert_header(("Authorization", format!("Bearer {token}")))
@@ -603,9 +613,20 @@ async fn test_re_enrollment_overwrites_stored_key() {
     assert_eq!(resp.status(), 200, "GET should succeed");
     let body: serde_json::Value = test::read_body_json(resp).await;
     assert_eq!(
-        body["Key"], key_v2,
-        "GET after re-enrollment must return the new key (key_v2)"
+        body["Key"], key_v1,
+        "The originally enrolled key must survive a refused re-enrollment"
     );
+
+    // Step 4: re-posting the SAME key is idempotent, not an error
+    let req = test::TestRequest::post()
+        .uri("/user-keys")
+        .insert_header(("Authorization", format!("Bearer {token}")))
+        .set_json(serde_json::json!({ "Key": &key_v1 }))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 200, "Idempotent re-enrollment should succeed");
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(body["Key"], key_v1);
 }
 
 #[actix_web::test]
@@ -855,4 +876,75 @@ async fn test_proxy_accounts_key_user_isolation() {
     let resp = test::call_service(&app, req).await;
     let body: serde_json::Value = test::read_body_json(resp).await;
     assert_eq!(body["Key"], key_b, "User B must retrieve their own key, not user A's");
+}
+
+// ============================================================================
+// Integration Tests — /admin belongs to Vaultwarden, not to the proxy
+//
+// The proxy exists to supply keys for a passwordless login; deciding who may
+// open Vaultwarden's own admin panel is Vaultwarden's job (ADMIN_TOKEN, or a
+// reverse proxy's auth policy in front of it). These tests pin that a request
+// for /admin is forwarded and answered upstream — never by the proxy itself.
+// ============================================================================
+
+#[actix_web::test]
+async fn test_proxy_forwards_admin_panel_to_vaultwarden() {
+    let upstream = actix_test::start(|| {
+        App::new().default_service(web::to(|req: actix_web::HttpRequest| async move {
+            actix_web::HttpResponse::Ok()
+                .content_type("text/html")
+                .body(format!("vaultwarden admin page for {}", req.path()))
+        }))
+    });
+    let upstream_url = upstream.url("").trim_end_matches('/').to_string();
+    let (_, _, _, vw_dec) = test_keys();
+    let (app_priv, app_pub, _, _) = test_keys();
+    let state = build_app_state_for_vw(&upstream_url, vw_dec, &app_priv, &app_pub);
+    let app = proxy_app!(state);
+
+    for path in ["/admin", "/admin/diagnostics", "/admin/config"] {
+        let req = test::TestRequest::get().uri(path).to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(
+            resp.status(),
+            200,
+            "GET {path} must reach the upstream; a proxy-generated 404 means the gate came back"
+        );
+        let body = String::from_utf8(test::read_body(resp).await.to_vec()).unwrap();
+        assert_eq!(
+            body,
+            format!("vaultwarden admin page for {path}"),
+            "body for {path} must be Vaultwarden's, not the proxy's"
+        );
+    }
+}
+
+#[actix_web::test]
+async fn test_proxy_does_not_answer_admin_locally() {
+    let upstream = actix_test::start(|| {
+        App::new().default_service(web::to(|_req: actix_web::HttpRequest| async move {
+            actix_web::HttpResponse::Ok().body("upstream")
+        }))
+    });
+    let upstream_url = upstream.url("").trim_end_matches('/').to_string();
+    let (_, _, _, vw_dec) = test_keys();
+    let (app_priv, app_pub, _, _) = test_keys();
+    let state = build_app_state_for_vw(&upstream_url, vw_dec, &app_priv, &app_pub);
+    let app = proxy_app!(state);
+
+    // Mixed case and a POST must also be forwarded verbatim — the old gate
+    // lowercased the path and rejected anything starting with /admin.
+    for (path, method) in [("/Admin", "GET"), ("/ADMIN", "GET"), ("/admin", "POST")] {
+        let req = match method {
+            "POST" => test::TestRequest::post().uri(path),
+            _ => test::TestRequest::get().uri(path),
+        }
+        .insert_header(("content-type", "application/x-www-form-urlencoded"))
+        .set_payload("token=whatever")
+        .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200, "{method} {path} must be forwarded upstream");
+        let body = String::from_utf8(test::read_body(resp).await.to_vec()).unwrap();
+        assert_eq!(body, "upstream", "{method} {path} was not answered by the upstream");
+    }
 }

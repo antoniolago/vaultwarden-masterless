@@ -3,14 +3,25 @@
 replicaCount: 1
 
 image:
-  repository: ghcr.io/antoniolago/vaultwarden-masterless
+  repository: harbor.lag0.com.br/library/vaultwarden-masterless
   pullPolicy: IfNotPresent
-  # `main` follows the latest build of the default branch; `sha-<short>` pins a commit.
-  tag: "main"
+  tag: ""  # Defaults to appVersion
 
 imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
+
+# Extra environment for the proxy, by reference — e.g.
+#   extraEnvFrom:
+#     - secretRef: {name: provisioning-secrets}
+# Values referenced as `env:<NAME>` inside config.provisioningConfig are read
+# from the process environment, so credentials stay in a Secret instead of the
+# rendered ConfigMap.
+#
+# This lives at the top level on purpose: templates/deployment.yaml reads
+# `.Values.extraEnvFrom`. It used to be documented under `config:`, where
+# nothing looked for it.
+extraEnvFrom: []
 
 # --- Core configuration ---
 config:
@@ -30,15 +41,25 @@ config:
   # Hours between automatic wrapping-secret rotations (0 = disabled)
   rotationIntervalHours: "0"
   # Tested Vaultwarden version for compatibility matrix
-  compatVwVersion: "1.37.3"
+  compatVwVersion: "1.37.5"
   # Tested Keycloak version for compatibility matrix
   compatKcVersion: "26.3.4"
   # Date of last compatibility test (ISO 8601 date)
-  compatLastTested: "2026-09-18"
+  compatLastTested: "2026-12-03"
   # JSON object of tested client versions
   compatClients: '{"web":"2024.x - 2026.x","desktop":"2024.x - 2026.x","browser_extension":"2024.x - 2026.x","mobile":"untested"}'
+  # Bootstrap the web vault entry point into SSO (`/#/sso?identifier=`) and
+  # complete client SSO delegations that arrive without an identifier.
+  # The web vault submits the SSO form itself — no client-side storage hacks.
+  autoSsoEnabled: "false"
+  # Free-form identifier used for the SSO state / `domain_hint`.
+  autoSsoIdentifier: "vaultwarden"
+  # Group-driven organisation/collection provisioning, as a JSON string
+  # (see docs/AUTO_SSO_AND_GROUP_PROVISIONING.md). Empty = disabled.
+  provisioningConfig: ""
+
   # URL of the compatibility matrix returned by GET /version (status_url)
-  compatStatusUrl: "https://github.com/antoniolago/vaultwarden-masterless/blob/main/COMPATIBILITY.md"
+  compatStatusUrl: "https://git.lag0.com.br/antoniolago/vaultwarden-masterless/blob/main/COMPATIBILITY.md"
   # External domain for JWT issuer validation (auto-set from vaultwarden.domain
   # when bundled VW is enabled). Required when VAULTWARDEN_URL is an internal
   # cluster address and VW's DOMAIN differs.
@@ -150,7 +171,7 @@ vaultwarden:
   enabled: false
   image:
     repository: vaultwarden/server
-    tag: "1.37.3"
+    tag: "1.37.5"
     pullPolicy: IfNotPresent
   # Public URL clients use to reach the vault (through the masterless proxy)
   domain: "https://vault.example.com"

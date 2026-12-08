@@ -211,6 +211,74 @@ impl VaultKeyManager {
     }
 }
 
+/// Seal a value the way Bitwarden clients expect vault data to look:
+/// `2.<base64(iv || ciphertext)>|<base64(hmac)>` — `AesCbc256_HmacSha256_B64`.
+///
+/// Collection names are vault data, not metadata. Vaultwarden stores
+/// `collections.name` exactly as the client sent it, so a plain name is served
+/// back to every client and rendered as "[error: cannot decrypt]".
+pub fn encrypt_string_type2(plaintext: &str, key_b64: &str) -> AppResult<String> {
+    use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+    use hmac::{Hmac, Mac};
+
+    let key = B64
+        .decode(key_b64.trim())
+        .map_err(|e| AppError::CryptoError(format!("vault key is not base64: {e}")))?;
+    if key.len() != 64 {
+        return Err(AppError::CryptoError(format!(
+            "AesCbc256_HmacSha256 needs a 64-byte key, got {}",
+            key.len()
+        )));
+    }
+    let (enc_key, mac_key) = key.split_at(32);
+
+    let mut iv = [0u8; 16];
+    OsRng.fill_bytes(&mut iv);
+    let ciphertext = cbc::Encryptor::<aes::Aes256>::new(enc_key.into(), &iv.into())
+        .encrypt_padded_vec_mut::<Pkcs7>(plaintext.as_bytes());
+
+    // The MAC covers iv || ciphertext, in that order.
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(mac_key)
+        .map_err(|e| AppError::CryptoError(format!("HMAC init failed: {e}")))?;
+    mac.update(&iv);
+    mac.update(&ciphertext);
+    let tag = mac.finalize().into_bytes();
+
+    // Bitwarden serialises as `type.iv|data|mac` — three base64 fields, IV
+    // first. Verified against a client-written `users.private_key`.
+    Ok(format!(
+        "2.{}|{}|{}",
+        B64.encode(iv),
+        B64.encode(&ciphertext),
+        B64.encode(tag)
+    ))
+}
+
+/// Whether a stored value already has the shape of an `EncString`.
+///
+/// Used to repair rows written before a value was sealed: those hold the plain
+/// text, which no client can decrypt. The check is structural on purpose — a
+/// value that merely starts with `2.` but has the wrong field count (an earlier
+/// build wrote `2.<iv||ciphertext>|<mac>`) is still unreadable for clients and
+/// must be rewritten.
+pub fn looks_like_enc_string(value: &str) -> bool {
+    match value.split_once('.') {
+        Some(("2", rest)) => {
+            let parts: Vec<&str> = rest.split('|').collect();
+            parts.len() == 3
+                && B64.decode(parts[0]).is_ok_and(|iv| iv.len() == 16)
+                && B64.decode(parts[1]).is_ok_and(|data| !data.is_empty() && data.len() % 16 == 0)
+                && B64.decode(parts[2]).is_ok_and(|mac| mac.len() == 32)
+        }
+        Some(("0", rest)) => rest
+            .split('|')
+            .count()
+            == 2
+            && rest.split('|').all(|p| B64.decode(p).is_ok_and(|v| !v.is_empty())),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,5 +478,95 @@ mod tests {
 
         let rec_after = db.get_user_key(&uid_after).unwrap().unwrap();
         assert_eq!(mgr.unseal_vault_key(&rec_after.encrypted_key).unwrap(), key_after);
+    }
+
+    /// The client-side half of a type 2 EncString, written here so the test
+    /// checks the format rather than only agreeing with our own writer.
+    fn open_type2(enc: &str, key: &[u8]) -> Result<String, String> {
+        use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+        use hmac::{Hmac, Mac};
+
+        let body = enc.strip_prefix("2.").ok_or("not a type 2 EncString")?;
+        let parts: Vec<&str> = body.split('|').collect();
+        if parts.len() != 3 {
+            return Err("expected iv|data|mac".to_string());
+        }
+        let iv = B64.decode(parts[0]).map_err(|e| e.to_string())?;
+        let ciphertext = B64.decode(parts[1]).map_err(|e| e.to_string())?;
+        let tag = B64.decode(parts[2]).map_err(|e| e.to_string())?;
+
+        let (enc_key, mac_key) = key.split_at(32);
+        let mut verifier =
+            <Hmac<Sha256> as Mac>::new_from_slice(mac_key).map_err(|e| e.to_string())?;
+        verifier.update(&iv);
+        verifier.update(&ciphertext);
+        verifier.verify_slice(&tag).map_err(|_| "MAC mismatch")?;
+
+        let plaintext = cbc::Decryptor::<aes::Aes256>::new(enc_key.into(), iv[..].into())
+            .decrypt_padded_vec_mut::<Pkcs7>(&ciphertext)
+            .map_err(|_| "padding")?;
+        String::from_utf8(plaintext).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn collection_names_round_trip_as_type_2_enc_strings() {
+        let key = vec![7u8; 64];
+        let sealed = encrypt_string_type2("TI", &B64.encode(&key)).unwrap();
+
+        assert!(sealed.starts_with("2."), "got {sealed}");
+        assert!(sealed.contains('|'));
+        assert!(looks_like_enc_string(&sealed));
+        assert_eq!(open_type2(&sealed, &key).unwrap(), "TI");
+
+        // Same plaintext twice must not produce the same ciphertext (fresh IV).
+        let again = encrypt_string_type2("TI", &B64.encode(&key)).unwrap();
+        assert_ne!(sealed, again);
+    }
+
+    #[test]
+    fn a_type_2_enc_string_from_another_key_is_rejected() {
+        let key = vec![7u8; 64];
+        let other = B64.encode(vec![8u8; 64]);
+        let sealed = encrypt_string_type2("TI", &other).unwrap();
+        assert_eq!(open_type2(&sealed, &key), Err("MAC mismatch".to_string()));
+    }
+
+    #[test]
+    fn plain_text_is_not_an_enc_string() {
+        for value in ["TI", "", "Imprensa", "2.not base64|also not", "x.abc"] {
+            assert!(!looks_like_enc_string(value), "{value} must not look sealed");
+        }
+    }
+
+    #[test]
+    fn the_serialised_layout_is_iv_data_mac() {
+        let key = vec![3u8; 64];
+        let sealed = encrypt_string_type2("Financeiro", &B64.encode(&key)).unwrap();
+        let parts: Vec<&str> = sealed.trim_start_matches("2.").split('|').collect();
+
+        assert_eq!(parts.len(), 3, "Bitwarden writes three fields: {sealed}");
+        assert_eq!(B64.decode(parts[0]).unwrap().len(), 16, "IV first");
+        assert_eq!(B64.decode(parts[1]).unwrap().len() % 16, 0, "then data");
+        assert_eq!(B64.decode(parts[2]).unwrap().len(), 32, "then the MAC");
+    }
+
+    #[test]
+    fn a_two_field_enc_string_does_not_count_as_sealed() {
+        // The shape an earlier build wrote, which clients reject as malformed.
+        let key = vec![3u8; 64];
+        let sealed = encrypt_string_type2("TI", &B64.encode(&key)).unwrap();
+        let parts: Vec<&str> = sealed.trim_start_matches("2.").split('|').collect();
+        let joined = format!("2.{}|{}", parts[0], parts[2]);
+        assert!(joined.starts_with("2."));
+        assert!(
+            !looks_like_enc_string(&joined),
+            "a two-field value must be rewritten, not accepted"
+        );
+    }
+
+    #[test]
+    fn sealing_requires_a_64_byte_key() {
+        let short = B64.encode(vec![1u8; 32]);
+        assert!(encrypt_string_type2("TI", &short).is_err());
     }
 }

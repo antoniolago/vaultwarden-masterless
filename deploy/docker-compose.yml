@@ -19,7 +19,7 @@
 services:
   # ---------- Vaultwarden (internal, not exposed to clients directly) ----------
   vaultwarden:
-    image: vaultwarden/server:1.37.3
+    image: vaultwarden/server:1.37.5
     container_name: vw-server
     restart: unless-stopped
     environment:

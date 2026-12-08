@@ -100,6 +100,28 @@ chmod +x scripts/generate-keys.sh
 
 Creates `rsa_private.pem` and `rsa_public.pem` in the specified directory.
 
+## Recording the login GIF
+
+`docs/assets/login.gif` is not hand-made: it is filmed from the real stack and
+regenerated on demand.
+
+```bash
+cd e2e-tests
+./record-login-gif.sh          # release build; docker or podman, whichever is available
+./record-login-gif.sh --debug  # much faster compile, same recording
+./record-login-gif.sh --keep   # leave Keycloak + Vaultwarden + proxy running
+```
+
+The script generates the keys, starts Keycloak (`:18080`) and Vaultwarden
+(`:18000`) in a container, runs the proxy from this checkout (TLS on `:18443`),
+seeds a throwaway account, films a returning-user login with Playwright
+(`playwright.demo.config.ts` + `demo/login_gif.spec.ts`, Chromium — Playwright
+cannot record video in Firefox) and converts the video with `ffmpeg`.
+
+`--width` (default 900) and `--fps` (default 12) control the output size; the
+service logs and the raw `.webm` stay in `e2e-tests/.demo-run/` (gitignored),
+which is also the quickest way to debug a flow without the compose lifecycle.
+
 ## Code Style
 
 - No `KC_` prefixes — all legacy naming has been removed

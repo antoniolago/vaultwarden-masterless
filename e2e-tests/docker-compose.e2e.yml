@@ -80,7 +80,7 @@ services:
   Vaultwarden:
     profiles: ["e2e", "vaultwarden"]
     container_name: e2e_vaultwarden-${ENV:-e2e}
-    image: vaultwarden/server:${VW_TAG:-1.37.3}
+    image: vaultwarden/server:${VW_TAG:-1.37.5}
     network_mode: "host"
     env_file: ${DC_ENV_FILE:-test.env}
     environment:

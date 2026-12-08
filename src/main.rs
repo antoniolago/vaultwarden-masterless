@@ -2,13 +2,16 @@
 
 mod api;
 mod auth;
+mod autologin;
 mod config;
 mod crypto;
 mod db;
 mod errors;
 mod models;
+mod provisioning;
 mod proxy;
 mod version_probe;
+mod vwdb;
 
 use std::sync::Arc;
 
@@ -20,6 +23,7 @@ use crate::api::AppState;
 use crate::config::Config;
 use crate::crypto::VaultKeyManager;
 use crate::db::Database;
+use crate::errors::AppError;
 
 #[actix_web::main]
 async fn main() -> anyhow::Result<()> {
@@ -68,6 +72,43 @@ async fn main() -> anyhow::Result<()> {
     let crypto = Arc::new(crypto);
     let config = Arc::new(config);
 
+    // Group-driven organisation/collection provisioning is optional and never
+    // blocks startup: a bad mapping is a configuration error, a broken VW
+    // connection only disables the reconciler.
+    let provisioner = match config.provisioning.clone() {
+        Some(pcfg) if pcfg.enabled => match provisioning::Provisioner::new(
+            pcfg,
+            db.clone(),
+            crypto.clone(),
+        )
+        .await
+        {
+            Ok(p) => {
+                tracing::info!(
+                    "Group provisioning ENABLED — organisation '{}' with {} configured group(s)",
+                    p.config.organization.name,
+                    p.config.groups.len()
+                );
+                Some(Arc::new(p))
+            }
+            // A mapping typo must fail loudly: it would otherwise provision the
+            // wrong permissions, silently, on somebody's login.
+            Err(e @ AppError::BadRequest(_)) => return Err(e.into()),
+            // An unreachable Vaultwarden database must not take the proxy (and
+            // with it SSO for every client) down; provisioning is skipped until
+            // the next start.
+            Err(e) => {
+                tracing::error!("Group provisioning disabled: cannot reach the Vaultwarden database: {e}");
+                None
+            }
+        },
+        Some(_) => {
+            tracing::info!("Group provisioning configured but disabled");
+            None
+        }
+        None => None,
+    };
+
     let bind_host = config.host.clone();
     let bind_port = config.port;
 
@@ -84,6 +125,7 @@ async fn main() -> anyhow::Result<()> {
         http_client,
         sso_cookies: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         vw_version: tokio::sync::Mutex::new(None),
+        provisioning: provisioner,
     });
 
     // Detect which Vaultwarden we are actually in front of, and keep re-checking:

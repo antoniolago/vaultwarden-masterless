@@ -5,3 +5,6 @@ test-results/
 data/
 blob-report/
 *.log
+
+# Login-GIF recorder (record-login-gif.sh): keys, containers data, video
+.demo-run/
