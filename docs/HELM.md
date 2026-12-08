@@ -12,14 +12,14 @@ charts/vaultwarden-masterless/
 
 ## OCI artifacts
 
-Chart and image live in separate Harbor projects:
+The chart and the image are published to GHCR by CI:
 
 ```bash
-# Helm chart -> `charts` project
-helm pull oci://harbor.lag0.com.br/charts/vaultwarden-masterless --version 0.4.0
+# Helm chart
+helm pull oci://ghcr.io/antoniolago/charts/vaultwarden-masterless --version 0.5.1
 
-# Image -> `library` project
-docker pull harbor.lag0.com.br/library/vaultwarden-masterless:<tag>
+# Container image
+docker pull ghcr.io/antoniolago/vaultwarden-masterless:<tag>
 ```
 
 ## Bundled stack (proxy + Vaultwarden + Keycloak)
@@ -28,11 +28,12 @@ No external dependencies beyond a cluster and a domain. Keycloak is configured
 by an init job (realm, OIDC client, demo user), which takes ~2 minutes.
 
 ```bash
-helm install demo oci://harbor.lag0.com.br/charts/vaultwarden-masterless \
-  --version 0.4.0 \
+helm install demo oci://ghcr.io/antoniolago/charts/vaultwarden-masterless \
+  --version 0.5.1 \
   --namespace vaultwarden-masterless-demo --create-namespace \
   --set fullnameOverride=demo \
-  --set image.tag=sha-44cfd570 \
+  --set image.repository=ghcr.io/antoniolago/vaultwarden-masterless \
+  --set image.tag=main \
   --set config.userKeysUrl=https://vault.example.com/user-keys \
   --set vaultwarden.enabled=true \
   --set vaultwarden.domain=https://vault.example.com \
@@ -56,14 +57,15 @@ Then log in at `https://vault.example.com`:
 ## Proxy only, in front of an existing Vaultwarden
 
 ```bash
-helm install masterless oci://harbor.lag0.com.br/charts/vaultwarden-masterless \
-  --version 0.4.0 \
+helm install masterless oci://ghcr.io/antoniolago/charts/vaultwarden-masterless \
+  --version 0.5.1 \
   --namespace vaultwarden \
   --set config.vaultwardenUrl=http://vaultwarden:80 \
   --set config.userKeysUrl=https://vault.example.com/user-keys \
   --set vaultwarden.enabled=false \
   --set vaultwardenRsaPublicKey.existingSecret=vw-rsa-pub-key \
-  --set image.tag=sha-44cfd570
+  --set image.repository=ghcr.io/antoniolago/vaultwarden-masterless \
+  --set image.tag=main
 ```
 
 The secret named by `vaultwardenRsaPublicKey.existingSecret` must contain
@@ -334,7 +336,7 @@ native apps ask for).
 
 | Value | Description | Default |
 |---|---|---|
-| `image.repository` | Proxy image | `harbor.lag0.com.br/library/vaultwarden-masterless` |
+| `image.repository` | Proxy image | `ghcr.io/antoniolago/vaultwarden-masterless` |
 | `image.tag` | Image tag (pin a SHA) | `""` (Chart.AppVersion) |
 | `config.vaultwardenUrl` | Internal Vaultwarden URL | `""` |
 | `config.userKeysUrl` | Public URL of `/user-keys` | `""` |

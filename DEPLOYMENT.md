@@ -5,7 +5,7 @@
 ### Pre-built Image
 
 ```bash
-docker pull harbor.lag0.com.br/library/vaultwarden-masterless:0.2.0
+docker pull ghcr.io/antoniolago/vaultwarden-masterless:0.8.0
 ```
 
 ### Build Locally
@@ -36,7 +36,7 @@ Minimal production compose — assumes you already have Vaultwarden and an SSO p
 ```yaml
 services:
   masterless:
-    image: harbor.lag0.com.br/library/vaultwarden-masterless:0.2.0
+    image: ghcr.io/antoniolago/vaultwarden-masterless:0.8.0
     restart: unless-stopped
     ports:
       - "8484:8484"

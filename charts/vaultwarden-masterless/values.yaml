@@ -3,7 +3,7 @@
 replicaCount: 1
 
 image:
-  repository: harbor.lag0.com.br/library/vaultwarden-masterless
+  repository: ghcr.io/antoniolago/vaultwarden-masterless
   pullPolicy: IfNotPresent
   tag: ""  # Defaults to appVersion
 

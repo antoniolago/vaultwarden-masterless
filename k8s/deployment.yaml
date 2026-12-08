@@ -21,8 +21,8 @@ spec:
     spec:
       containers:
         - name: masterless
-          # Pin to a released tag from the `library` project (never :latest in production)
-          image: harbor.lag0.com.br/library/vaultwarden-masterless:0.2.0
+          # Pin to a released image tag (never :latest in production)
+          image: ghcr.io/antoniolago/vaultwarden-masterless:0.8.0
           ports:
             - containerPort: 8484
               name: http
