@@ -2,7 +2,7 @@ apiVersion: v2
 name: vaultwarden-masterless
 description: Masterpassword-less SSO proxy for Vaultwarden — stores user encryption keys and patches API responses
 type: application
-version: 0.5.1
+version: 0.8.0
 appVersion: "0.8.0"
 home: https://git.lag0.com.br/antoniolago/vaultwarden-masterless
 sources:
