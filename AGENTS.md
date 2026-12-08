@@ -47,7 +47,7 @@ e2e-tests/                # Playwright browser tests (Firefox)
 ├── global-utils.ts            # Start/stop/wait helpers
 └── run-e2e-tests.sh           # Single entry point
 
-charts/vaultwarden-masterless/  # Helm chart (published to Harbor `charts` OCI)
+charts/vaultwarden-masterless/  # Helm chart (published to GHCR `charts` OCI)
 ├── Chart.yaml
 ├── values.yaml
 └── templates/                  # 18 templates including bundled VW + Keycloak
