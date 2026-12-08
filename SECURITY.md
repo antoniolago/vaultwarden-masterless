@@ -33,9 +33,11 @@ These are design consequences, not bugs — but they are the reason this is expe
 
 Please report suspected vulnerabilities privately rather than opening a public issue:
 
-- Preferred: GitHub private vulnerability reporting —
-  <https://github.com/antoniolago/vaultwarden-masterless/security/advisories/new>
-- Alternative: open an issue asking for a private contact channel, **without** the details.
+- Preferred: the canonical repository's private channel — open an issue on
+  <https://git.lag0.com.br/antoniolago/vaultwarden-masterless/issues> asking for a private
+  contact, **without** the details.
+- If you reached this through the public GitHub mirror, use its private vulnerability
+  reporting — <https://github.com/antoniolago/vaultwarden-masterless/security/advisories/new>.
 
 Please include the version (`GET /version`), the Vaultwarden and OIDC-provider versions,
 and a minimal reproduction.

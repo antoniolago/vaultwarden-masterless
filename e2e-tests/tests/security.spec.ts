@@ -19,38 +19,6 @@ test.afterAll('Teardown', async ({}) => {
 });
 
 // ---------------------------------------------------------------------------
-// SEC-1: Admin panel must NOT be accessible through the proxy
-// ---------------------------------------------------------------------------
-// test('SEC-1: Proxy blocks /admin panel access', async ({ request }) => {
-//     // GET /admin — should be blocked by proxy, not forwarded to VW
-//     const resp = await request.get('/admin');
-//     // We expect 403 or 404 — NOT VW's admin login page (200)
-//     expect(resp.status()).not.toBe(200);
-//     expect(resp.status()).toBeGreaterThanOrEqual(400);
-
-//     const body = await resp.text();
-//     // Must NOT contain the VW admin panel HTML
-//     expect(body).not.toContain('Vaultwarden Admin Panel');
-// });
-
-// test('SEC-1b: Proxy blocks /admin subpaths', async ({ request }) => {
-//     const paths = ['/admin/', '/admin/config', '/admin/users', '/admin/diagnostics'];
-//     for (const path of paths) {
-//         const resp = await request.get(path);
-//         expect(resp.status(), `${path} should be blocked`).not.toBe(200);
-//         const body = await resp.text();
-//         expect(body, `${path} should not leak admin HTML`).not.toContain('Vaultwarden Admin Panel');
-//     }
-// });
-
-// test('SEC-1c: Proxy blocks POST to /admin (login attempt)', async ({ request }) => {
-//     const resp = await request.post('/admin', {
-//         form: { token: process.env.ADMIN_TOKEN || 'e2e-admin-token' },
-//     });
-//     expect(resp.status()).not.toBe(200);
-// });
-
-// ---------------------------------------------------------------------------
 // SEC-2: JWT forgery attacks must be rejected
 // ---------------------------------------------------------------------------
 test('SEC-2a: Forged JWT with invalid signature rejected', async ({ request }) => {

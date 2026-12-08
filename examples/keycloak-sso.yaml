@@ -1,0 +1,188 @@
+---
+# A worked example: the whole stack behind a Keycloak that you already run.
+#
+# Everything here is fictional on purpose — the company, the realm, the domain
+# and the registry are placeholders. Copy this file, replace the values marked
+# `<...>` with your own, and delete what you do not use.
+#
+# The shape is what matters:
+#
+#   clients ─► proxy (this chart) ─► Vaultwarden (bundled) ─► PostgreSQL
+#                    │
+#                    └─ Key Connector key store (SQLite on a block volume)
+#
+# Why the proxy sits in front: it holds each user's wrapped encryption key, so
+# after the IdP login the vault opens without a master password. The browser and
+# the desktop/mobile clients only ever talk to the proxy's Service.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: vaultwarden-masterless
+  namespace: cofre
+spec:
+  interval: 12h
+  url: oci://registry.aurora.example.com/charts/vaultwarden-masterless
+  ref:
+    # Pin a range, not `latest`: the chart and the image are versioned together
+    # and a silent minor bump can change the Key Connector payload shape.
+    semver: "0.6.x"
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: cofre
+  namespace: cofre
+spec:
+  releaseName: cofre
+  targetNamespace: cofre
+  interval: 30m
+  chartRef:
+    kind: OCIRepository
+    name: vaultwarden-masterless
+    namespace: cofre
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      retries: 3
+      remediateLastFailure: true
+  values:
+    # Pins the object names the rest of your infra refers to: Service
+    # `masterless` (the port the Ingress/VirtualService must point at), PVCs
+    # `masterless-data` and `masterless-vaultwarden-data`, and
+    # app.kubernetes.io/name=vaultwarden-masterless on the pods.
+    fullnameOverride: masterless
+
+    # Secrets the proxy reads through `env:<NAME>` inside provisioningConfig
+    # below. Keeping them here (instead of in the ConfigMap) means the group
+    # source credentials and the database URL never sit in a rendered config.
+    # `optional: true` lets the pod start before the Secrets exist.
+    extraEnvFrom:
+      # DATABASE_URL — the Vaultwarden database. Provisioning writes straight
+      # into the organisation/collection tables, so it needs the same connection
+      # Vaultwarden uses.
+      - secretRef:
+          name: cofre-db
+          optional: true
+      # Client secret of the IdP client used to read groups.
+      - secretRef:
+          name: cofre-provisioning
+          optional: true
+
+    image:
+      repository: registry.aurora.example.com/apps/vaultwarden-masterless
+      # Never rely on the chart default here: in most registries the 0.2.x/0.3.x
+      # tags are chart artifacts, not images, and the pod ends in
+      # ImagePullBackOff. Pin the image build that matches your chart.
+      tag: "0.6.0"
+      pullPolicy: IfNotPresent
+
+    config:
+      # Must match the public host: it is the URL clients call to hand over and
+      # fetch user keys.
+      userKeysUrl: "https://cofre.aurora.example.com/user-keys"
+      logLevel: "info"
+      # The Vaultwarden release the proxy was tested against — see
+      # COMPATIBILITY.md in this repo. Bump both ends together.
+      compatVwVersion: "1.37.5"
+      # Synthetic organisation the proxy reports during the Key Connector flow.
+      syntheticOrgName: "Aurora Labs"
+      syntheticOrgIdentifier: "AURORA"
+
+      # Auto-SSO: the proxy injects a bootstrap into the web vault document so
+      # the SPA lands on `/#/sso?identifier=AURORA` and submits the SSO form
+      # itself. Deliberately not a 302 on `/`: the desktop client and the
+      # browser extension delegate SSO to that same page with clientId/state/
+      # codeChallenge, and a server redirect would drop them.
+      #
+      # The identifier has to be accepted by Vaultwarden's
+      # /api/organizations/domain/sso/prevalidate — that is why it matches the
+      # synthetic organisation above.
+      autoSsoEnabled: "true"
+      autoSsoIdentifier: "AURORA"
+
+      # --- Group-driven provisioning (optional but this is the useful part) ---
+      #
+      # Creates the organisation, one collection per group, and puts each person
+      # in the collection their IdP group grants. Nothing secret is written here:
+      # `env:` is resolved in the process from extraEnvFrom above, and a missing
+      # variable logs a failure instead of taking the pod down.
+      provisioningConfig: |
+        {"enabled":true,
+         "databaseUrl":"env:DATABASE_URL",
+         "organization":{"name":"Aurora Labs","billingEmail":"it@aurora.example.com","ownerEmail":"owner@aurora.example.com"},
+         "groups":{
+           "Platform":{"collections":{"Platform":"manage"}},
+           "Finance":{"collections":{"Finance":"write"}},
+           "Marketing":{"collections":{"Marketing":"write"}},
+           "Support":{"collections":{"Support":"write"}}},
+         "groupSource":{"kind":"keycloak","url":"https://id.aurora.example.com","realm":"aurora",
+                        "clientId":"provisioning","clientSecret":"env:PROVISIONING_IDP_CLIENT_SECRET"},
+         "prune":true}
+
+    # Key Connector key store: one SQLite file. Give it a block volume, not a
+    # network share — SQLite takes a lock per transaction and on NFS/SMB every
+    # one of them turns into a round trip to the lock daemon.
+    persistence:
+      enabled: true
+      storageClass: "block-storage"
+      size: 1Gi
+
+    # --- Bundled Vaultwarden ---
+    vaultwarden:
+      enabled: true
+      image:
+        repository: vaultwarden/server
+        # Same version the proxy declares compatibility with.
+        tag: "1.37.5"
+        pullPolicy: IfNotPresent
+
+      domain: "https://cofre.aurora.example.com"
+      # Password signup off: SSO is the only door.
+      signupsAllowed: "false"
+      ssoOnly: "true"
+
+      # Without an admin token /admin answers 404 — and /admin is the only way
+      # to create the organisation, invite people and disable a user.
+      adminToken:
+        existingSecret: "cofre-secrets"
+        key: "ADMIN_TOKEN"
+
+      sso:
+        clientId: "cofre"
+        clientSecret:
+          existingSecret: "cofre-secrets"
+          key: "SSO_CLIENT_SECRET"
+        authority: "https://id.aurora.example.com/realms/aurora"
+        pkce: "true"
+
+      # Dedicated database. Never point two Vaultwarden instances at one schema.
+      databaseUrl:
+        existingSecret: "cofre-db"
+        key: "DATABASE_URL"
+
+      # Attachments and icon cache. ReadWriteMany because the backup CronJob
+      # mounts this volume while the pod runs.
+      persistence:
+        enabled: true
+        storageClass: "shared-storage"
+        accessMode: ReadWriteMany
+        size: 2Gi
+
+      extraEnv:
+        TZ: "America/Sao_Paulo"
+        # People authenticate at the IdP, so the first SSO login creates the
+        # account. Without this they would have to be invited from /admin first.
+        # Password signup stays off — this flag only applies to the SSO path.
+        SSO_SIGNUPS_ALLOWED: "true"
+
+      # The chart's setup Job calls /api/accounts/organizations without the
+      # admin token header and fails; create the organisation in /admin after
+      # the first login instead.
+      orgSetup:
+        enabled: false
+
+    # You already run the IdP.
+    keycloak:
+      enabled: false

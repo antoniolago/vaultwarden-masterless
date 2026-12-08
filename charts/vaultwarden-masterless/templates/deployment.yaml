@@ -48,6 +48,12 @@ spec:
           envFrom:
             - configMapRef:
                 name: {{ include "vaultwarden-masterless.fullname" . }}-config
+            {{- with .Values.extraEnvFrom }}
+            # Referenced, never inlined: PROVISIONING_CONFIG lives in the
+            # ConfigMap, so anything secret it needs (the Vaultwarden database
+            # URL, group-source credentials) is read from here via `env:<NAME>`.
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           volumeMounts:
             - name: data
               mountPath: /data

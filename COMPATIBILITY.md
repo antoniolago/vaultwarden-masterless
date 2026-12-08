@@ -1,6 +1,6 @@
 # vaultwarden-masterless — Compatibility Matrix
 
-> **Last updated:** 2026-09-18
+> **Last updated:** 2026-12-03
 > **Live status:** `GET /version` on any running instance
 > **Project status:** 🧪 **experimental** — see the notice in [README.md](./README.md) and
 > [SECURITY.md](./SECURITY.md). Releases are for test instances and evaluation.
@@ -21,7 +21,7 @@ run has drifted from what was tested.
 
 | Component | Tested Version(s) | Status |
 |-----------|-------------------|--------|
-| **Vaultwarden** | 1.37.3 | ✅ Tested |
+| **Vaultwarden** | 1.37.5 | ✅ Tested |
 | **Keycloak** | 26.3.4 | ✅ Tested |
 | **vaultwarden-masterless** | 0.2.0 | ✅ Current |
 
@@ -132,7 +132,7 @@ variable:
 ```bash
 # Full stack (Keycloak + Vaultwarden + masterless) on a specific VW version
 cd e2e-tests
-VW_TAG=1.37.3 ./run-e2e-tests.sh
+VW_TAG=1.37.5 ./run-e2e-tests.sh
 ```
 
 CI runs this against the versions in the compatibility matrix
@@ -166,8 +166,8 @@ Every vaultwarden-masterless instance exposes `GET /version`:
   "version": "0.2.0",
   "build": "sha-1a2b3c4d",
   "compatibility": {
-    "vaultwarden": "1.37.3",
-    "vaultwarden_detected": "1.37.3",
+    "vaultwarden": "1.37.5",
+    "vaultwarden_detected": "1.37.5",
     "status": "match",
     "keycloak": "26.3.4",
     "clients": {
@@ -176,8 +176,8 @@ Every vaultwarden-masterless instance exposes `GET /version`:
       "browser_extension": "2024.x - 2026.x",
       "mobile": "2026.x (biometrics or PIN must be enabled in the app)"
     },
-    "last_tested": "2026-09-18",
-    "status_url": "https://github.com/antoniolago/vaultwarden-masterless/blob/main/COMPATIBILITY.md"
+    "last_tested": "2026-12-03",
+    "status_url": "https://git.lag0.com.br/antoniolago/vaultwarden-masterless/blob/main/COMPATIBILITY.md"
   },
   "alive": true
 }

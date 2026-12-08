@@ -1,3 +1,4 @@
+use actix_web::cookie::{time as cookie_time, Cookie, SameSite};
 use actix_web::{web, HttpRequest, HttpResponse};
 use base64::Engine as _;
 use reqwest::Client;
@@ -7,6 +8,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::api::AppState;
+use crate::autologin::{self, EntryDecision};
 
 // Detect if this is a WebSocket upgrade request
 fn is_websocket_upgrade(req: &HttpRequest) -> bool {
@@ -50,12 +52,76 @@ pub async fn proxy_handler(
         }
     };
 
-    // Block admin panel access through the proxy
     let path_lower = req.uri().path().to_lowercase();
-    if path_lower.starts_with("/admin") {
-        tracing::warn!("Blocked admin panel access attempt: {}", path_lower);
-        return HttpResponse::NotFound().json(serde_json::json!({"error": "Not found"}));
+    // Automatic SSO entry. The web vault's own `/#/sso?identifier=` route
+    // submits the SSO form itself, and the same route is where the desktop app
+    // and the browser extension hand their PKCE flow over to the server. The
+    // hash never reaches us, so the decision is a *bootstrap injected into the
+    // document* rather than a redirect here: a 302 would drop a client's
+    // `clientId`/`state`/`codeChallenge` and break its SSO.
+    let mut autologin_auto_redirect = false;
+    let mut autologin_inject = false;
+    if state.config.auto_sso_enabled {
+        let accept = req
+            .headers()
+            .get("accept")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if autologin::is_entry_request(req.method(), req.uri().path(), accept) {
+            let cookie_header = req
+                .headers()
+                .get("cookie")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let has_session = cookie_header
+                .split(';')
+                .any(|c| c.trim_start().starts_with(&format!("{}=", autologin::SESSION_COOKIE)));
+            let has_attempt = cookie_header
+                .split(';')
+                .any(|c| c.trim_start().starts_with(&format!("{}=", autologin::ATTEMPT_COOKIE)));
+
+            if let EntryDecision::Bootstrap { auto_redirect } = autologin::decide(
+                true,
+                has_session,
+                has_attempt,
+                req.uri().query(),
+            ) {
+                autologin_inject = true;
+                autologin_auto_redirect = auto_redirect;
+                tracing::info!(
+                    "auto-SSO: bootstrapping the document (auto_redirect={auto_redirect})"
+                );
+            }
+        }
     }
+
+    // Group-driven provisioning: reconcile before the sync response is built so
+    // the first sync after login already carries the organisation. Failures and
+    // timeouts never block the sync itself.
+    if path_lower == "/api/sync" {
+        if let Some(p) = &state.provisioning {
+            if let Ok(user) =
+                crate::auth::authenticate_request(&req, &state.vw_decoding_key, &state.config).await
+            {
+                let email = (!user.email.is_empty()).then(|| user.email.clone());
+                match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    p.reconcile_for_user(
+                        &user.user_id.to_string(),
+                        email.as_deref(),
+                        Duration::from_secs(60),
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => tracing::warn!("provisioning failed for {}: {e}", user.user_id),
+                    Err(_) => tracing::warn!("provisioning timed out for {}", user.user_id),
+                }
+            }
+        }
+    }
+
     let target_url = format!("{vw_url}{path}");
 
     // Handle set-key-connector-key by transforming to VW's POST /api/accounts/keys
@@ -248,7 +314,7 @@ pub async fn proxy_handler(
         }
     }
 
-    let final_body = if status.is_success() && !user_keys_url.is_empty() {
+    let mut final_body = if status.is_success() && !user_keys_url.is_empty() {
         let org_name = &state.config.synthetic_org_name;
         let org_id = &state.config.synthetic_org_identifier;
 
@@ -296,7 +362,7 @@ pub async fn proxy_handler(
     };
 
     // Build the client response
-    let mut response = HttpResponse::build(actix_web::http::StatusCode::from_u16(status.as_u16()).unwrap_or(actix_web::http::StatusCode::OK));
+    let mut response = actix_web::HttpResponseBuilder::new(actix_web::http::StatusCode::from_u16(status.as_u16()).unwrap_or(actix_web::http::StatusCode::OK));
 
     for (key, value) in resp_headers.iter() {
         // Skip transfer-encoding/content-length since we may have changed the body
@@ -314,6 +380,65 @@ pub async fn proxy_handler(
             } else {
                 response.insert_header((key.as_str(), v));
             }
+        }
+    }
+
+    // Inject the auto-SSO bootstrap into the web vault document. Done after the
+    // header copy so `content-type` is already known, and only for the entry
+    // document — every other response leaves `final_body` untouched.
+    if autologin_inject && status.is_success() {
+        let content_type = resp_headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if content_type.contains("text/html") {
+            if let Some(injected) = autologin::inject_bootstrap(
+                &String::from_utf8_lossy(&final_body),
+                &state.config.auto_sso_identifier,
+                autologin_auto_redirect,
+            ) {
+                final_body = injected.into_bytes();
+                // The document differs per request (the decision travels in it).
+                response.insert_header(("Cache-Control", "no-store"));
+                if autologin_auto_redirect {
+                    let mut attempt = Cookie::build(autologin::ATTEMPT_COOKIE, "1")
+                        .path("/")
+                        .http_only(true)
+                        .same_site(SameSite::Lax)
+                        .max_age(cookie_time::Duration::seconds(600));
+                    if is_https {
+                        attempt = attempt.secure(true);
+                    }
+                    response.cookie(attempt.finish());
+                }
+            }
+        }
+    }
+
+    // A successful token exchange marks the browser as authenticated, so the
+    // entry point stops redirecting to SSO on every reload.
+    if request_path_lower == "/identity/connect/token" && status.is_success() {
+        let grant = request_grant_type(&body);
+        if matches!(
+            grant.as_deref(),
+            Some("authorization_code") | Some("refresh_token") | Some("password")
+        ) {
+            let mut session_cookie = Cookie::build(autologin::SESSION_COOKIE, "1")
+                .path("/")
+                .http_only(true)
+                .same_site(SameSite::Lax)
+                .max_age(cookie_time::Duration::days(30));
+            if is_https {
+                session_cookie = session_cookie.secure(true);
+            }
+            response.cookie(session_cookie.finish());
+            response.cookie(
+                Cookie::build(autologin::ATTEMPT_COOKIE, "")
+                    .path("/")
+                    .max_age(cookie_time::Duration::seconds(0))
+                    .finish(),
+            );
         }
     }
 

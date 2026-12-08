@@ -5,7 +5,7 @@
 ### Pre-built Image
 
 ```bash
-docker pull ghcr.io/antoniolago/vaultwarden-masterless:main
+docker pull harbor.lag0.com.br/library/vaultwarden-masterless:0.2.0
 ```
 
 ### Build Locally
@@ -36,7 +36,7 @@ Minimal production compose — assumes you already have Vaultwarden and an SSO p
 ```yaml
 services:
   masterless:
-    image: ghcr.io/antoniolago/vaultwarden-masterless:main
+    image: harbor.lag0.com.br/library/vaultwarden-masterless:0.2.0
     restart: unless-stopped
     ports:
       - "8484:8484"
@@ -135,7 +135,7 @@ With this setup, `USER_KEYS_URL` would be `https://vault.example.com/user-keys`.
 
 ## Configuration Reference
 
-See the main [README.md](./README.md#configuration-reference) for all environment variables.
+See the main [docs/CONFIGURATION.md](./docs/CONFIGURATION.md) for all environment variables.
 
 ### Key production settings
 
@@ -159,4 +159,18 @@ If you lose the RSA private key, **all stored user keys are unrecoverable**. Bac
 
 1. Restore the database file and RSA keys to their configured paths
 2. Start vaultwarden-masterless — it will recover the wrapping secret from the database using the RSA key
-3. All user keys will be accessible immediately
+3. All user keys will be accessible immediately
+
+### The user key is never replaced silently
+
+The key enrolled for an account is what encrypts every item it owns. A second
+client, or a login that generates a fresh key, will happily `POST /user-keys` with
+a different one — and storing it leaves everything the account already saved
+unreadable, with no way back (the old key only exists in the client that had it).
+
+So a first enrollment is refused with `409` when Vaultwarden already holds a key
+for that account, and a re-enrollment with a *different* key is refused too. Both
+cases log at `error` with the reason. `ALLOW_KEY_REPLACEMENT=true` performs the
+replacement deliberately; use it for a real rotation (and take a backup of the
+proxy's SQLite first — it is the only place the key lives).
+

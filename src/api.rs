@@ -26,6 +26,8 @@ pub struct AppState {
     /// Vaultwarden version detected at runtime (refreshed in the background).
     /// `None` means we could not reach Vaultwarden.
     pub vw_version: Mutex<Option<String>>,
+    /// Group-driven organisation/collection provisioning (optional).
+    pub provisioning: Option<std::sync::Arc<crate::provisioning::Provisioner>>,
 }
 
 // GET /alive — health check
@@ -107,6 +109,62 @@ pub async fn get_user_key(
         .json(KeyRetrievalPayload { key: decrypted_key }))
 }
 
+/// Whether a first enrollment would replace a key the account already has.
+///
+/// Kept separate from the HTTP calls so the rule can be tested without a
+/// Vaultwarden: refusing is the safe default, replacing needs both the upstream
+/// key and the explicit flag.
+fn account_key_replacement_conflict(vault_has_key: bool, allow_replacement: bool) -> bool {
+    vault_has_key && !allow_replacement
+}
+
+/// Whether Vaultwarden already stores a user key for this account.
+///
+/// Any failure is reported as "no key": an unreachable Vaultwarden must not lock
+/// people out of their own vault on login.
+async fn account_has_vault_key(state: &AppState, req: &HttpRequest) -> bool {
+    let Some(auth) = req
+        .headers()
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let url = format!(
+        "{}/api/accounts/profile",
+        state.config.vaultwarden_url.trim_end_matches('/')
+    );
+    let Ok(response) = state
+        .http_client
+        .get(&url)
+        .header("Authorization", auth)
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await
+    else {
+        tracing::warn!("enrollment: could not ask Vaultwarden for the account key");
+        return false;
+    };
+    if !response.status().is_success() {
+        tracing::warn!(
+            "enrollment: Vaultwarden profile returned {}",
+            response.status()
+        );
+        return false;
+    }
+    let Ok(body) = response.json::<serde_json::Value>().await else {
+        return false;
+    };
+    // `key` sits at the root of the profile; tolerate the wrapped shape too.
+    let key = body
+        .get("key")
+        .or_else(|| body.get("profile").and_then(|p| p.get("key")));
+    // `null` and "" both mean "no key yet" — an SSO account starts without one.
+    key.and_then(|value| value.as_str())
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false)
+}
+
 // POST /user-keys — store the user's encryption key (idempotent enrollment)
 //
 // The Bitwarden web vault calls POST /user-keys for BOTH new and returning
@@ -120,27 +178,71 @@ pub async fn post_user_key(
     let user = auth::authenticate_request(&req, &state.vw_decoding_key, &state.config).await?;
 
     if let Some(record) = state.db.get_user_key(&user.user_id)? {
-        // UK_enc missing means this is a re-enrollment — allow overwrite
-        let has_uk_enc = state.db.get_user_encrypted_key(&user.user_id)?.is_some();
-        if has_uk_enc {
-            let decrypted_key = state.crypto.unseal_vault_key(&record.encrypted_key)?;
-            tracing::info!("Key ENROLL (EXISTING) for user {} via POST /user-keys (idempotent)", user.user_id);
-            return Ok(HttpResponse::Ok()
-                .insert_header(("Cache-Control", "no-store, no-cache, must-revalidate"))
-                .insert_header(("Pragma", "no-cache"))
-                .insert_header(("X-Content-Type-Options", "nosniff"))
-                .json(KeyRetrievalPayload { key: decrypted_key }));
-        } else {
-            // Re-enrollment: overwrite with new key
+        // The stored key is the one that encrypts everything this account has.
+        // Returning it is the idempotent case; replacing it is only ever safe
+        // when the arriving key is the same, or when someone asked for a
+        // rotation — a client that re-enrolls on its own (a second client, a
+        // login that generates a fresh key) would otherwise orphan the vault.
+        let stored_key = state.crypto.unseal_vault_key(&record.encrypted_key)?;
+        if stored_key != body.key {
+            if !state.config.allow_key_replacement {
+                tracing::error!(
+                    "Key ENROLL REFUSED for user {}: a different key arrived for an account that \
+                     already has one. The stored key encrypts its existing items, so replacing it \
+                     would leave them unreadable. Rotate deliberately with \
+                     ALLOW_KEY_REPLACEMENT=true.",
+                    user.user_id
+                );
+                return Err(AppError::Conflict(format!(
+                    "Account already has a key; enrolling a different one would make its existing \
+                     items unreadable (user {})",
+                    user.user_id
+                )));
+            }
             let encrypted = state.crypto.seal_vault_key(&body.key)?;
             state.db.update_user_key(&user.user_id, &encrypted)?;
-            tracing::info!("Key ENROLL (RE-ENROLLMENT) for user {} — key overwritten", user.user_id);
+            tracing::warn!(
+                "Key ENROLL (REPLACEMENT allowed by ALLOW_KEY_REPLACEMENT) for user {} — key replaced",
+                user.user_id
+            );
             return Ok(HttpResponse::Ok()
                 .insert_header(("Cache-Control", "no-store, no-cache, must-revalidate"))
                 .insert_header(("Pragma", "no-cache"))
                 .insert_header(("X-Content-Type-Options", "nosniff"))
                 .json(KeyRetrievalPayload { key: body.key.clone() }));
         }
+        tracing::info!("Key ENROLL (EXISTING) for user {} via POST /user-keys (idempotent)", user.user_id);
+        return Ok(HttpResponse::Ok()
+            .insert_header(("Cache-Control", "no-store, no-cache, must-revalidate"))
+            .insert_header(("Pragma", "no-cache"))
+            .insert_header(("X-Content-Type-Options", "nosniff"))
+            .json(KeyRetrievalPayload { key: stored_key }));
+    }
+
+    // First enrollment in masterless. If Vaultwarden already holds a key for this
+    // account, that key — not the one arriving here — is what encrypts the
+    // existing items (it was created by a password login, before the connector
+    // was in the path). Storing this one silently orphans everything the account
+    // already saved, so it takes an explicit opt-in.
+    let vault_has_key = account_has_vault_key(&state, &req).await;
+    if account_key_replacement_conflict(vault_has_key, state.config.allow_key_replacement) {
+        tracing::error!(
+            "Key ENROLL REFUSED for user {}: Vaultwarden already stores a key for this account, \
+             so the items it saved are encrypted with that key. Enrolling this one would leave \
+             them unreadable. Rotate deliberately with ALLOW_KEY_REPLACEMENT=true.",
+            user.user_id
+        );
+        return Err(AppError::Conflict(format!(
+            "Account already has a key in Vaultwarden; enrolling a different one would make its \
+             existing items unreadable (user {})",
+            user.user_id
+        )));
+    }
+    if vault_has_key {
+        tracing::warn!(
+            "Key ENROLL (REPLACEMENT allowed by ALLOW_KEY_REPLACEMENT) for user {}",
+            user.user_id
+        );
     }
 
     let encrypted = state.crypto.seal_vault_key(&body.key)?;
@@ -200,4 +302,21 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
         .route("/user-keys", web::post().to(post_user_key))
         .route("/user-keys", web::put().to(put_user_key))
         .route("/user-keys", web::delete().to(delete_user_key));
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_first_enrollment_never_replaces_an_existing_key_unless_allowed() {
+        // Vaultwarden has no key for the account: normal first enrollment.
+        assert!(!account_key_replacement_conflict(false, false));
+        // The account already has a key (set by a password login): refuse.
+        assert!(account_key_replacement_conflict(true, false));
+        // ...unless the operator asked for a rotation.
+        assert!(!account_key_replacement_conflict(true, true));
+        assert!(!account_key_replacement_conflict(false, true));
+    }
 }

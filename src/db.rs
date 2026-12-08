@@ -55,6 +55,25 @@ impl Database {
             CREATE TABLE IF NOT EXISTS app_data (
                 key   TEXT PRIMARY KEY NOT NULL,
                 value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS org_keys (
+                org_uuid      TEXT PRIMARY KEY NOT NULL,
+                encrypted_key BLOB NOT NULL,
+                created_at    TEXT NOT NULL,
+                updated_at    TEXT NOT NULL
+            );
+
+            -- Which public key an organisation membership's `akey` was wrapped
+            -- for. RSA-OAEP is randomised, so the ciphertext differs on every
+            -- wrap: this row is what makes the question answerable without
+            -- rewriting the row on every sync.
+            CREATE TABLE IF NOT EXISTS membership_keys (
+                org_uuid      TEXT NOT NULL,
+                user_uuid     TEXT NOT NULL,
+                public_key_sha TEXT NOT NULL,
+                updated_at    TEXT NOT NULL,
+                PRIMARY KEY (org_uuid, user_uuid)
             );",
         )
         .map_err(|e| AppError::DatabaseError(format!("Migration failed: {e}")))?;
@@ -268,6 +287,74 @@ impl Database {
             params![key, value],
         )
         .map_err(|e| AppError::DatabaseError(format!("Upsert failed: {e}")))?;
+        Ok(())
+    }
+
+    // --- Organisation keys (group provisioning) ---
+
+    /// Sealed organisation key, if this instance already generated one.
+    pub fn get_org_key(&self, org_uuid: &str) -> AppResult<Option<Vec<u8>>> {
+        let conn = self.conn.lock().map_err(|e| AppError::DatabaseError(e.to_string()))?;
+        let mut stmt = conn
+            .prepare("SELECT encrypted_key FROM org_keys WHERE org_uuid = ?1")
+            .map_err(|e| AppError::DatabaseError(format!("Prepare failed: {e}")))?;
+        let result = stmt
+            .query_row(params![org_uuid], |row| row.get(0))
+            .optional()
+            .map_err(|e| AppError::DatabaseError(format!("Query failed: {e}")))?;
+        Ok(result)
+    }
+
+    pub fn insert_org_key(&self, org_uuid: &str, encrypted_key: &[u8]) -> AppResult<()> {
+        let conn = self.conn.lock().map_err(|e| AppError::DatabaseError(e.to_string()))?;
+        let now = format_datetime(&Utc::now().naive_utc());
+        conn.execute(
+            "INSERT INTO org_keys (org_uuid, encrypted_key, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT (org_uuid) DO UPDATE SET encrypted_key = excluded.encrypted_key,
+                                                 updated_at = excluded.updated_at",
+            params![org_uuid, encrypted_key, now],
+        )
+        .map_err(|e| AppError::DatabaseError(format!("Insert org key failed: {e}")))?;
+        Ok(())
+    }
+
+    // --- Membership key fingerprints (group provisioning) ---
+
+    /// Fingerprint of the user public key the stored `akey` was wrapped for.
+    pub fn get_membership_fingerprint(
+        &self,
+        org_uuid: &str,
+        user_uuid: &str,
+    ) -> AppResult<Option<String>> {
+        let conn = self.conn.lock().map_err(|e| AppError::DatabaseError(e.to_string()))?;
+        let mut stmt = conn
+            .prepare("SELECT public_key_sha FROM membership_keys WHERE org_uuid = ?1 AND user_uuid = ?2")
+            .map_err(|e| AppError::DatabaseError(format!("Prepare failed: {e}")))?;
+        let result = stmt
+            .query_row(params![org_uuid, user_uuid], |row| row.get(0))
+            .optional()
+            .map_err(|e| AppError::DatabaseError(format!("Query failed: {e}")))?;
+        Ok(result)
+    }
+
+    pub fn set_membership_fingerprint(
+        &self,
+        org_uuid: &str,
+        user_uuid: &str,
+        public_key_sha: &str,
+    ) -> AppResult<()> {
+        let conn = self.conn.lock().map_err(|e| AppError::DatabaseError(e.to_string()))?;
+        let now = format_datetime(&Utc::now().naive_utc());
+        conn.execute(
+            "INSERT INTO membership_keys (org_uuid, user_uuid, public_key_sha, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (org_uuid, user_uuid) DO UPDATE SET
+                 public_key_sha = excluded.public_key_sha,
+                 updated_at = excluded.updated_at",
+            params![org_uuid, user_uuid, public_key_sha, now],
+        )
+        .map_err(|e| AppError::DatabaseError(format!("Insert membership key failed: {e}")))?;
         Ok(())
     }
 }

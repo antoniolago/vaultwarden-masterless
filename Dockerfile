@@ -50,11 +50,14 @@ ENV DATABASE_PATH=/data/masterless.sqlite
 ENV RSA_PRIVATE_KEY_FILE=/data/rsa_private.pem
 ENV RSA_PUBLIC_KEY_FILE=/data/rsa_public.pem
 ENV VAULTWARDEN_RSA_PUBLIC_KEY_FILE=/data/vw_rsa_key.pub.pem
-ENV BUILD_SHA=dev
-ENV COMPAT_VW_VERSION=1.37.3
+# The commit this image was built from: CI passes `--build-arg BUILD_SHA=$GITHUB_SHA`
+# so `/version` in a running pod names the code it is serving, not "dev".
+ARG BUILD_SHA=dev
+ENV BUILD_SHA=${BUILD_SHA}
+ENV COMPAT_VW_VERSION=1.37.5
 ENV COMPAT_KC_VERSION=26.3.4
 ENV COMPAT_CLIENTS={"web":"2024.x - 2026.x","desktop":"2024.x - 2026.x","browser_extension":"2024.x - 2026.x","mobile":"untested"}
-ENV COMPAT_LAST_TESTED=2026-09-18
+ENV COMPAT_LAST_TESTED=2026-12-03
 
 EXPOSE 8484
 

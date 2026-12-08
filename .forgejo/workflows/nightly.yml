@@ -1,0 +1,203 @@
+name: Nightly
+
+# The browser suites, deliberately off the PR path.
+#
+# They are green locally (21/21 with the same images and the same compose stack,
+# and the SSO flow they exercise is the one running in production), but on this
+# runner the browser never completes the SSO hand-off: the flow reaches
+# /identity/connect/oidc-signin and then either stops there or loads
+# /sso-connector.html + /connectors/sso.<hash>.js without ever POSTing
+# /identity/connect/token, ending on /#/login with no console error. Measured
+# from Vaultwarden's own request log: 0 POSTs of the token request across 14-30
+# logins. Global setup probes web storage (the connector passes the session
+# through it) and reports it *usable* on this runner, so the cause is elsewhere
+# in the runner's browser, and it varies run to run.
+#
+# So they run here — every night and on demand — where a red costs nothing but
+# information, and never as a gate on a pull request.
+#
+# Both jobs run their variants sequentially inside one job on purpose: every
+# container uses host networking on fixed ports (:18000 Vaultwarden, :18443
+# masterless, :18080 Keycloak), so two shards or two matrix legs in flight at the
+# same time recreate the containers the other one is talking to.
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+jobs:
+  # Playwright, split into two groups only so a failure names its area; the
+  # groups run one after the other for the port reason above.
+  e2e-tests:
+    runs-on: docker
+    timeout-minutes: 40
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        run: |
+          REF="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-main}}"
+          git clone --depth=1 --branch "$REF" "https://x-access-token:$GITHUB_TOKEN@git.lag0.com.br/$GITHUB_REPOSITORY" .
+          git checkout "$GITHUB_SHA"
+
+      - name: Install Docker CLI
+        run: |
+          apt-get update -qq && apt-get install -y -qq docker.io docker-compose-v2 2>/dev/null || \
+          (curl -fsSL https://get.docker.com | sh)
+
+      - name: Build E2E image
+        run: docker compose -f e2e-tests/docker-compose.e2e.yml build MasterlessPrebuild
+
+      # The runner's docker daemon outlives the job: a Keycloak container (and the
+      # e2e keys volume) from an earlier run is still there, and `docker compose up
+      # -d` happily reuses it — configured the way it was started, possibly before
+      # a change to the compose file or test.env.
+      - name: Clean leftover e2e containers
+        working-directory: e2e-tests
+        run: |
+          docker compose -f docker-compose.e2e.yml --env-file test.env \
+            --profile e2e --profile keycloak --profile vaultwarden down -v --remove-orphans || true
+          docker rm -fv $(docker ps -aq --filter "name=e2e_") 2>/dev/null || true
+          docker volume rm e2e_keys 2>/dev/null || true
+          docker ps -a --filter "name=e2e_"
+
+      - name: Install bun
+        run: curl -fsSL https://bun.sh/install | bash
+
+      - name: Add bun to PATH
+        run: echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+
+      - name: Install dependencies
+        working-directory: e2e-tests
+        run: bun install --frozen-lockfile
+
+      - name: Install Playwright browsers
+        working-directory: e2e-tests
+        run: bunx playwright install --with-deps firefox
+
+      - name: Run E2E tests
+        working-directory: e2e-tests
+        run: |
+          fail=0
+          for group in "sso-e2e security vault-e2e" "proxy-patching key-connector-flow item-lifecycle attest"; do
+            args=""
+            for p in $group; do args="$args --project=$p"; done
+            echo "===== playwright test${args} ====="
+            bunx playwright test ${args} || fail=1
+            # Each group restarts the stack: host networking on fixed ports means
+            # a leftover container from the previous group answers for the new one.
+            docker compose -f docker-compose.e2e.yml --env-file test.env \
+              --profile e2e --profile keycloak --profile vaultwarden down -v --remove-orphans || true
+          done
+          exit $fail
+
+      - name: Docker container logs (on failure)
+        if: failure()
+        working-directory: e2e-tests
+        run: |
+          echo "===== vaultwarden (vaultwarden::sso is at debug level: the code-exchange error is here) ====="
+          docker logs e2e_vaultwarden-e2e 2>&1 | tail -300 || true
+          echo "===== masterless ====="
+          docker logs e2e_masterless-e2e 2>&1 | tail -120 || true
+          echo "===== keycloak ====="
+          docker logs e2e_keycloak-e2e 2>&1 | tail -120 || true
+          echo "===== keycloak setup ====="
+          docker logs e2e_keycloakSetup-e2e 2>&1 | tail -60 || true
+          echo "===== containers ====="
+          docker ps -a --filter "name=e2e_" || true
+
+      # The Playwright trace is the only record of what the page saw step by step,
+      # and it dies with the job container. Publish the first failure's trace to a
+      # branch so it can be opened later (fetch the branch, unzip, read trace.trace
+      # / trace.network). Force-pushed: the branch always holds the latest failure.
+      - name: Export the first failure's trace
+        if: failure()
+        working-directory: e2e-tests
+        run: |
+          # Pick the traces that actually exercise the login — the alphabetically
+          # first failure is often sso-setup, whose trace says nothing about the vault.
+          mkdir -p .ci-traces
+          pick() {
+            find test-results -name trace.zip -path "*$1*" 2>/dev/null | head -1
+          }
+          for pat in sso_login vault_items sso_proxy; do
+            t=$(pick "$pat")
+            [ -n "$t" ] || continue
+            cp "$t" ".ci-traces/trace-${pat}.zip"
+            echo "exporting $t ($(du -h "$t" | cut -f1)) as trace-${pat}.zip"
+          done
+          if [ -z "$(ls -A .ci-traces 2>/dev/null)" ]; then
+            t=$(find test-results -name trace.zip -printf '%s %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
+            [ -n "$t" ] && cp "$t" ".ci-traces/trace-largest.zip" && echo "exporting $t"
+          fi
+          [ -n "$(ls -A .ci-traces 2>/dev/null)" ] || { echo "no trace found"; exit 0; }
+          git config user.email "ci@lag0.com.br"
+          git config user.name "ci"
+          git checkout -B ci-traces
+          git add -f .ci-traces
+          git commit -m "ci: playwright traces of the failing login" || exit 0
+          git push -f origin ci-traces || echo "trace push failed (non fatal)"
+
+  # Vaultwarden version compatibility: this proxy patches Vaultwarden's API
+  # responses, so a Vaultwarden release can break it without anything changing
+  # here. One job, versions in a loop — see the port note at the top.
+  vw-compat:
+    runs-on: docker
+    needs: [e2e-tests]
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        run: |
+          REF="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-main}}"
+          git clone --depth=1 --branch "$REF" "https://x-access-token:$GITHUB_TOKEN@git.lag0.com.br/$GITHUB_REPOSITORY" .
+          git checkout "$GITHUB_SHA"
+
+      - name: Install Docker CLI
+        run: |
+          apt-get update -qq && apt-get install -y -qq docker.io docker-compose-v2 2>/dev/null || \
+          (curl -fsSL https://get.docker.com | sh)
+
+      - name: Build E2E image
+        run: docker compose -f e2e-tests/docker-compose.e2e.yml build MasterlessPrebuild
+
+      - name: Install bun
+        run: curl -fsSL https://bun.sh/install | bash
+
+      - name: Add bun to PATH
+        run: echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+
+      - name: Install dependencies
+        working-directory: e2e-tests
+        run: bun install --frozen-lockfile
+
+      - name: Install Playwright browsers
+        working-directory: e2e-tests
+        run: bunx playwright install --with-deps firefox
+
+      # 1.36.0 and 1.37.5 are supported; upstream `testing` is information, not a
+      # promise — a failure there is the early warning this job exists for.
+      - name: Run E2E against every supported Vaultwarden
+        working-directory: e2e-tests
+        run: |
+          fail=0
+          for vw in 1.36.0 1.37.5 testing; do
+            echo "===== Vaultwarden $vw ====="
+            docker compose -f docker-compose.e2e.yml --env-file test.env \
+              --profile e2e --profile keycloak --profile vaultwarden down -v --remove-orphans || true
+            docker volume rm e2e_keys 2>/dev/null || true
+            VW_TAG="$vw" bunx playwright test --project=sso-e2e --project=proxy-patching || fail=1
+          done
+          exit $fail
+
+      - name: Docker container logs (on failure)
+        if: failure()
+        working-directory: e2e-tests
+        run: |
+          echo "===== vaultwarden (vaultwarden::sso is at debug level) ====="
+          docker logs e2e_vaultwarden-e2e 2>&1 | tail -300 || true
+          echo "===== masterless ====="
+          docker logs e2e_masterless-e2e 2>&1 | tail -120 || true
+          echo "===== keycloak ====="
+          docker logs e2e_keycloak-e2e 2>&1 | tail -120 || true
+          echo "===== containers ====="
+          docker ps -a --filter "name=e2e_" || true

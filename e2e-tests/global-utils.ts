@@ -224,8 +224,13 @@ export async function clickAddItem(page: Page) {
     await dismissOnboardingOverlays(page);
 
     const candidates = [
+        // 1.37.5 relabelled the primary action to "+ Add"; older releases and the
+        // empty state still say "New"/"New item". Accept all of them — the proxy
+        // declares compatibility across these versions, so the test has to as well.
+        page.getByRole('button', { name: '+ Add', exact: true }),
         page.getByRole('button', { name: 'New', exact: true }),
         page.getByRole('button', { name: 'New item', exact: true }),
+        page.getByRole('button', { name: 'Add', exact: true }),
     ];
 
     for (const candidate of candidates) {
@@ -235,7 +240,7 @@ export async function clickAddItem(page: Page) {
         }
     }
 
-    throw new Error('[clickAddItem] no "New"/"New item" button on the vault page');
+    throw new Error('[clickAddItem] no "+ Add"/"New"/"New item" button on the vault page');
 }
 
 /**

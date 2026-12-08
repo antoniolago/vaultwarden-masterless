@@ -115,6 +115,24 @@ bunx playwright test --reporter=list
 docker compose --profile e2e --profile keycloak --env-file test.env down
 ```
 
+## Recording the login GIF
+
+`record-login-gif.sh` films the login and writes `../docs/assets/login.gif` — the
+animation the main README embeds.
+
+```bash
+./record-login-gif.sh          # release build; uses docker or podman, whichever works
+./record-login-gif.sh --debug  # faster compile, same recording
+./record-login-gif.sh --keep   # keep Keycloak/Vaultwarden/proxy up for debugging
+```
+
+It is independent of `run-e2e-tests.sh` and of `playwright.config.ts`: it starts
+the three services itself (Keycloak `:18080`, Vaultwarden `:18000`, proxy TLS
+`:18443`), seeds a throwaway account with `demo/login_gif.spec.ts` (video off),
+then films a returning-user login with `playwright.demo.config.ts` (Chromium,
+video on — Playwright cannot record video in Firefox) and converts the `.webm`
+with `ffmpeg`. Logs and the raw video stay in `.demo-run/` (gitignored).
+
 ## Directory Structure
 
 ```
@@ -134,7 +152,11 @@ e2e-tests/
 ├── global-setup.ts          # Key generation + container builds
 ├── global-utils.ts          # Start/stop/wait helpers
 ├── playwright.config.ts     # Projects: sso-setup → sso-e2e → sso-teardown
+├── playwright.demo.config.ts # GIF recorder only (Chromium, video on)
+├── demo/
+│   └── login_gif.spec.ts    # seeds an account, then films a returning login
 ├── package.json
 ├── run-e2e-tests.sh         # Single command entry point
+├── record-login-gif.sh      # Writes ../docs/assets/login.gif
 └── README.md
 ```

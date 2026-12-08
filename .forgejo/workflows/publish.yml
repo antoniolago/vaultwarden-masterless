@@ -1,0 +1,166 @@
+name: Release
+
+# Builds and publishes the two artifacts consumers actually pull:
+#
+#   image  harbor.lag0.com.br/library/vaultwarden-masterless:<tag>
+#   chart  oci://harbor.lag0.com.br/charts/vaultwarden-masterless:<version>
+#
+# Triggers, and what each one publishes:
+#
+#   push to main      sha-<short> and main                       (no chart: its
+#                                                                 version is a
+#                                                                 release, and
+#                                                                 re-pushing one
+#                                                                 is not a thing)
+#   push of tag v*    sha-<short>, <version> and latest + chart <version>
+#   workflow_dispatch  same as a tag, with `version` supplied by hand (this is
+#                     how a release candidate gets an image and a chart without
+#                     merging)
+#
+# The chart is packaged with --version/--app-version from the release tag, so the
+# chart's default image tag is the image this run pushed. Before that it took
+# whatever Chart.yaml happened to say, which is how the chart ended up pointing
+# at an image two versions older than itself.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version to publish, e.g. v0.5.0 (empty: only sha-/main tags)"
+        required: false
+        default: ""
+
+# Serialised per ref: a release push and a merge to main both want the runner,
+# and a half-built image is worse than a queued one.
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: harbor.lag0.com.br
+  IMAGE_NAME: harbor.lag0.com.br/library/vaultwarden-masterless
+  CHART_PATH: charts/vaultwarden-masterless
+
+jobs:
+  docker-publish:
+    runs-on: docker
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        run: |
+          REF="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-main}}"
+          git clone --depth=1 --branch "$REF" "https://x-access-token:$GITHUB_TOKEN@git.lag0.com.br/$GITHUB_REPOSITORY" .
+          # depth-1 clone: fetch the commit under test by name, or a non-tip
+          # $GITHUB_SHA has no tree here ("fatal: unable to read tree").
+          git fetch --depth=1 origin "$GITHUB_SHA" || git fetch --unshallow origin
+          git checkout "$GITHUB_SHA"
+
+      - name: Resolve version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          sha_short=$(echo "$GITHUB_SHA" | cut -c1-8)
+          version=""
+          # A tag push is the release event; a dispatch may carry one by hand.
+          case "$GITHUB_REF" in
+            refs/tags/*) version="${GITHUB_REF#refs/tags/}" ;;
+            *)           version="${INPUT_VERSION:-}" ;;
+          esac
+          version="${version#v}"
+          # Refuse to invent a tag from an unexpanded expression or a typo: an
+          # expression that did not expand fails this pattern like anything else.
+          if [ -n "$version" ]; then
+            echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || {
+              echo "version '$version' is not x.y.z[-suffix]" >&2; exit 1; }
+          fi
+          echo "sha_short=$sha_short" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publishing image sha-$sha_short${version:+, version $version}${version:+, latest}"
+
+      - name: Install Docker CLI
+        run: |
+          apt-get update -qq && apt-get install -y -qq docker.io docker-compose-v2 2>/dev/null || \
+          (curl -fsSL https://get.docker.com | sh)
+
+      - name: Build image
+        run: DOCKER_BUILDKIT=1 docker build --build-arg BUILD_SHA="$GITHUB_SHA" -t build-output .
+
+      - name: Log in to Harbor
+        run: |
+          printf '%s' "$HARBOR_PASSWORD" | docker login "$REGISTRY" --username "$HARBOR_USERNAME" --password-stdin
+        env:
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+
+      - name: Tag and push
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          SHA_SHORT: ${{ steps.ver.outputs.sha_short }}
+        run: |
+          set -eu
+          docker tag build-output "$IMAGE_NAME:sha-$SHA_SHORT"
+          docker push "$IMAGE_NAME:sha-$SHA_SHORT"
+          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            docker tag build-output "$IMAGE_NAME:main"
+            docker push "$IMAGE_NAME:main"
+          fi
+          if [ -n "$VERSION" ]; then
+            docker tag build-output "$IMAGE_NAME:$VERSION"
+            docker push "$IMAGE_NAME:$VERSION"
+            docker tag build-output "$IMAGE_NAME:latest"
+            docker push "$IMAGE_NAME:latest"
+          fi
+
+  helm-publish:
+    runs-on: docker
+    needs: [docker-publish]
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        run: |
+          REF="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-main}}"
+          git clone --depth=1 --branch "$REF" "https://x-access-token:$GITHUB_TOKEN@git.lag0.com.br/$GITHUB_REPOSITORY" .
+          # depth-1 clone: fetch the commit under test by name, or a non-tip
+          # $GITHUB_SHA has no tree here ("fatal: unable to read tree").
+          git fetch --depth=1 origin "$GITHUB_SHA" || git fetch --unshallow origin
+          git checkout "$GITHUB_SHA"
+
+      - name: Resolve version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          version=""
+          case "$GITHUB_REF" in
+            refs/tags/*) version="${GITHUB_REF#refs/tags/}" ;;
+            *)           version="${INPUT_VERSION:-}" ;;
+          esac
+          version="${version#v}"
+          echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || version=""
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Helm
+        run: curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+
+      - name: Lint chart
+        run: helm lint ${{ env.CHART_PATH }}
+
+      # Only a versioned release publishes a chart: an unversioned push has no
+      # version to name it, and overwriting a published one is not allowed.
+      - name: Package and push chart
+        if: steps.ver.outputs.version != ''
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+        run: |
+          set -eu
+          printf '%s' "$HARBOR_PASSWORD" | helm registry login "$REGISTRY" --username "$HARBOR_USERNAME" --password-stdin
+          helm package "$CHART_PATH" --destination /tmp/charts \
+            --version "$VERSION" --app-version "$VERSION"
+          helm push "/tmp/charts/vaultwarden-masterless-$VERSION.tgz" "oci://$REGISTRY/charts"

@@ -85,6 +85,13 @@ spec:
               value: {{ .Values.vaultwarden.sso.authority | quote }}
             - name: SSO_PKCE
               value: {{ .Values.vaultwarden.sso.pkce | quote }}
+            {{- if .Values.config.provisioningConfig }}
+            # Group-granted collection access is only evaluated by Vaultwarden
+            # when this is on. The provisioner writes the rows; Vaultwarden has
+            # to include them in /api/sync.
+            - name: ORG_GROUPS_ENABLED
+              value: "true"
+            {{- end }}
             - name: ROCKET_ADDRESS
               value: "0.0.0.0"
             - name: ROCKET_PORT

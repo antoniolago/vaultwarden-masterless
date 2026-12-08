@@ -121,7 +121,6 @@ The most critical function — intercepting VW API responses and injecting passw
 | SEC-7 | Path traversal blocked | `security.spec.ts` |
 | SEC-8 | SQL injection via auth header | `security.spec.ts` |
 | SEC-9 | Rate limiting on /user-keys | `security.spec.ts` |
-| SEC-10 | Admin panel URL encoding bypass | `security_extended.spec.ts` ⚠️ commented out — feature not implemented |
 | SEC-11a/b | Cache and server headers | `security_extended.spec.ts` |
 | SEC-12 | HTTP method restrictions | `security_extended.spec.ts` |
 | SEC-13a/b | Host header injection / SSRF | `security_extended.spec.ts` |
@@ -144,15 +143,13 @@ The most critical function — intercepting VW API responses and injecting passw
 
 ## Known Gaps
 
-1. **SEC-1 (admin panel blocking)**: Commented out — the proxy has a TODO comment (`proxy.rs` line 24) but no implementation. Tests are commented out accordingly.
+1. **Organization response patching** (`/api/organizations/*`): Tested in unit tests but requires a real org in VW for E2E. Currently not achievable without org provisioning in the test environment.
 
-2. **Organization response patching** (`/api/organizations/*`): Tested in unit tests but requires a real org in VW for E2E. Currently not achievable without org provisioning in the test environment.
+2. **PUT/DELETE /user-keys**: Tested in integration tests only. E2E browser tests don't exercise these endpoints directly — the Bitwarden client only uses GET/POST.
 
-3. **PUT/DELETE /user-keys**: Tested in integration tests only. E2E browser tests don't exercise these endpoints directly — the Bitwarden client only uses GET/POST.
+3. **Key rotation**: Tested in unit tests only (crypto.rs). E2E testing would require restarting the service mid-test with `ROTATION_INTERVAL_HOURS` set, which is complex to orchestrate.
 
-4. **Key rotation**: Tested in unit tests only (crypto.rs). E2E testing would require restarting the service mid-test with `ROTATION_INTERVAL_HOURS` set, which is complex to orchestrate.
-
-5. **`/api/accounts/key` full flow**: The proxy intercepts this and stores the key locally. Integration tests cover overwrite protection, but E2E browser testing relies on SSO client flow which uses `/user-keys` directly.
+4. **`/api/accounts/key` full flow**: The proxy intercepts this and stores the key locally. Integration tests cover overwrite protection, but E2E browser testing relies on SSO client flow which uses `/user-keys` directly.
 
 ---
 

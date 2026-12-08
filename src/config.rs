@@ -38,6 +38,16 @@ pub struct Config {
     pub compat_last_tested: String,
     /// URL of the compatibility matrix published for this build
     pub compat_status_url: String,
+    /// Redirect the web vault entry point straight into SSO.
+    /// Allow `POST /user-keys` to replace a key that the account already has in
+    /// Vaultwarden. Off by default: that key encrypts every existing item, so
+    /// replacing it by accident turns the whole vault unreadable.
+    pub allow_key_replacement: bool,
+    pub auto_sso_enabled: bool,
+    /// Value sent as `identifier` — free-form; it becomes part of the SSO state.
+    pub auto_sso_identifier: String,
+    /// Group-driven organisation/collection provisioning (JSON config).
+    pub provisioning: Option<crate::provisioning::ProvisioningConfig>,
 }
 
 impl Config {
@@ -77,11 +87,27 @@ impl Config {
             synthetic_org_identifier: env::var("SYNTHETIC_ORG_IDENTIFIER")
                 .unwrap_or_else(|_| "vaultwarden-masterless".to_string()),
             build_sha: env::var("BUILD_SHA").unwrap_or_else(|_| String::new()),
-            compat_vw_version: env::var("COMPAT_VW_VERSION").unwrap_or_else(|_| "1.37.3".to_string()),
+            compat_vw_version: env::var("COMPAT_VW_VERSION").unwrap_or_else(|_| "1.37.5".to_string()),
             compat_kc_version: env::var("COMPAT_KC_VERSION").unwrap_or_else(|_| "26.3.4".to_string()),
             compat_clients: env::var("COMPAT_CLIENTS").unwrap_or_else(|_| r#"{"web":"2024.x - 2026.x","desktop":"2024.x - 2026.x","browser_extension":"2024.x - 2026.x","mobile":"untested"}"#.to_string()),
-            compat_last_tested: env::var("COMPAT_LAST_TESTED").unwrap_or_else(|_| "2026-09-18".to_string()),
-            compat_status_url: env::var("COMPAT_STATUS_URL").unwrap_or_else(|_| "https://github.com/antoniolago/vaultwarden-masterless/blob/main/COMPATIBILITY.md".to_string()),
+            compat_last_tested: env::var("COMPAT_LAST_TESTED").unwrap_or_else(|_| "2026-12-03".to_string()),
+            compat_status_url: env::var("COMPAT_STATUS_URL").unwrap_or_else(|_| "https://git.lag0.com.br/antoniolago/vaultwarden-masterless/blob/main/COMPATIBILITY.md".to_string()),
+            allow_key_replacement: env::var("ALLOW_KEY_REPLACEMENT")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+            auto_sso_enabled: env::var("AUTO_SSO_ENABLED")
+                .unwrap_or_else(|_| "false".to_string())
+                .parse()
+                .unwrap_or(false),
+            auto_sso_identifier: env::var("AUTO_SSO_IDENTIFIER")
+                .unwrap_or_else(|_| "vaultwarden".to_string()),
+            provisioning: match env::var("PROVISIONING_CONFIG") {
+                Ok(raw) if !raw.trim().is_empty() => Some(
+                    serde_json::from_str(&raw)
+                        .map_err(|e| anyhow::anyhow!("PROVISIONING_CONFIG is not valid JSON: {e}"))?,
+                ),
+                _ => None,
+            },
         })
     }
 }

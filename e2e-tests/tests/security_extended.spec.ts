@@ -19,43 +19,6 @@ test.afterAll('Teardown', async ({}) => {
     await utils.stopVaultAndMasterless();
 });
 
-// // ===========================================================================
-// // SEC-10: Admin panel bypass via URL encoding tricks
-// // ===========================================================================
-// test('SEC-10a: Proxy blocks /admin with URL-encoded separators', async ({ request }) => {
-//     const bypassAttempts = [
-//         '/admin%00',           // null byte injection
-//         '/admin%20',           // space suffix
-//         '/admin%2f',           // encoded slash
-//         '/admin%2Fconfig',     // encoded slash + subpath
-//         '/./admin',            // dot segment
-//         '/admin/.',            // trailing dot segment
-//         '/admin/..',           // dot-dot after admin
-//     ];
-//     for (const path of bypassAttempts) {
-//         const resp = await request.get(path);
-//         const body = await resp.text();
-//         expect(body, `${path} must not leak admin HTML`).not.toContain('Vaultwarden Admin Panel');
-//         expect(body, `${path} must not contain admin form`).not.toContain('name="token"');
-//     }
-// });
-
-// test('SEC-10b: Proxy blocks /admin with mixed-case and trailing characters', async ({ request }) => {
-//     const bypassAttempts = [
-//         '/Admin',
-//         '/ADMIN',
-//         '/aDmIn',
-//         '/admin;',
-//         '/admin?foo=bar',
-//         '/admin#fragment',
-//     ];
-//     for (const path of bypassAttempts) {
-//         const resp = await request.get(path);
-//         const body = await resp.text();
-//         expect(body, `${path} must not expose admin panel`).not.toContain('Vaultwarden Admin Panel');
-//     }
-// });
-
 // ===========================================================================
 // SEC-11: Security headers on sensitive endpoints
 // ===========================================================================
