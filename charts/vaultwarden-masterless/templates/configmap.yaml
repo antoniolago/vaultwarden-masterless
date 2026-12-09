@@ -29,6 +29,7 @@ data:
   ROTATION_INTERVAL_HOURS: {{ .Values.config.rotationIntervalHours | quote }}
   AUTO_SSO_ENABLED: {{ .Values.config.autoSsoEnabled | default "false" | quote }}
   AUTO_SSO_IDENTIFIER: {{ .Values.config.autoSsoIdentifier | default "vaultwarden" | quote }}
+  SSO_EMAIL_HINT: {{ .Values.config.ssoEmailHint | default "true" | quote }}
   {{- if .Values.config.provisioningConfig }}
   PROVISIONING_CONFIG: {{ .Values.config.provisioningConfig | quote }}
   {{- end }}

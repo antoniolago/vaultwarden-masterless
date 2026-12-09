@@ -264,6 +264,27 @@ pub async fn proxy_handler(
     let status = upstream_resp.status();
     let resp_headers = upstream_resp.headers().clone();
 
+    // What a login actually carried, without any secret: the SSO remember flow
+    // depends on the client sending its own token, and "did it?" is the first
+    // question any report about this feature asks.
+    if request_path_lower == "/identity/connect/token" {
+        let field = |name: &str| -> bool {
+            url::form_urlencoded::parse(body.as_ref())
+                .any(|(key, value)| key.eq_ignore_ascii_case(name) && !value.is_empty())
+        };
+        tracing::debug!(
+            "token request: grant={:?} device={} two_factor_provider={:?} two_factor_token={}",
+            url::form_urlencoded::parse(body.as_ref())
+                .find(|(key, _)| key.eq_ignore_ascii_case("grant_type"))
+                .map(|(_, value)| value.into_owned()),
+            field("device_identifier"),
+            url::form_urlencoded::parse(body.as_ref())
+                .find(|(key, _)| key.eq_ignore_ascii_case("two_factor_provider"))
+                .map(|(_, value)| value.into_owned()),
+            field("two_factor_token")
+        );
+    }
+
     // Read the response body
     let resp_body = match upstream_resp.bytes().await {
         Ok(b) => b,
@@ -397,6 +418,10 @@ pub async fn proxy_handler(
                 &String::from_utf8_lossy(&final_body),
                 &state.config.auto_sso_identifier,
                 autologin_auto_redirect,
+                state
+                    .config
+                    .sso_email_hint
+                    .then_some(crate::remember_hint::PATH),
             ) {
                 final_body = injected.into_bytes();
                 // The document differs per request (the decision travels in it).

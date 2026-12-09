@@ -76,6 +76,8 @@ fn state(upstream: &str, auto_sso: bool, identifier: &str) -> web::Data<AppState
         allow_key_replacement: false,
         auto_sso_enabled: auto_sso,
         auto_sso_identifier: identifier.into(),
+        sso_email_hint: true,
+        vw_database_url: None,
         provisioning: None,
     };
 
@@ -88,6 +90,7 @@ fn state(upstream: &str, auto_sso: bool, identifier: &str) -> web::Data<AppState
         sso_cookies: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         vw_version: tokio::sync::Mutex::new(None),
         provisioning: None,
+        vw_db: None,
     })
 }
 

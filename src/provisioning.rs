@@ -68,7 +68,7 @@ fn default_true() -> bool {
 /// would be readable by anyone with `get configmap`. `env:` keeps the value in a
 /// Secret and the document free of credentials; a missing variable resolves to
 /// the empty string, which then fails the same way an empty literal would.
-fn resolve_secret(value: &str) -> String {
+pub(crate) fn resolve_secret(value: &str) -> String {
     match value.strip_prefix("env:") {
         Some(name) => std::env::var(name).unwrap_or_default(),
         None => value.to_string(),

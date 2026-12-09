@@ -26,6 +26,15 @@ purpose:
 - SSO is the only authentication path and is delegated to your OIDC provider. A
   misconfigured provider (for example one that lets anyone obtain a token for an existing
   user) becomes a vault compromise. Configure the provider strictly.
+- **Second factors belong to Vaultwarden, not to this proxy.** Vaultwarden's own 2FA runs
+  unchanged on SSO logins. `SSO_EMAIL_HINT` exists only so the page can find the "remember
+  this device" token **it already stored**: the proxy answers
+  `/vwml/remember-hint?device=<uuid>` with the account email behind a device that holds a
+  live token, and never with the token itself. A browser without a token sends nothing and
+  is challenged as usual, so the endpoint cannot skip a factor — see
+  [docs/SSO_REMEMBER_DEVICE.md](docs/SSO_REMEMBER_DEVICE.md). It does reveal the account
+  email to anyone who knows a provisioned device identifier, so keep request bodies out of
+  logs and treat device identifiers as private; `SSO_EMAIL_HINT=false` turns it off.
 
 These are design consequences, not bugs — but they are the reason this is experimental.
 
