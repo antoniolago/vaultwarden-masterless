@@ -85,9 +85,36 @@ pub struct MembershipRow {
     pub atype: i64,
 }
 
+/// One Vaultwarden Postgres connection, re-opened on demand.
+///
+/// The reconciler used to keep the single `Client` it got at startup. A server
+/// side drop (restart, `pg_terminate_backend` during a restore, network blip)
+/// kills the background connection task, and from then on every statement
+/// answers `connection closed` for the rest of the process lifetime — which is
+/// how organisation provisioning stayed silently broken for hours while logins
+/// kept working. Keeping the URL lets the next statement reconnect instead.
+pub struct PgLink {
+    url: String,
+    client: tokio::sync::Mutex<Option<Client>>,
+}
+
+impl PgLink {
+    async fn open(url: &str) -> AppResult<Client> {
+        let (client, connection) = tokio_postgres::connect(url, NoTls)
+            .await
+            .map_err(|e| AppError::DatabaseError(format!("Vaultwarden Postgres connect failed: {e}")))?;
+        tokio::spawn(async move {
+            if let Err(e) = connection.await {
+                tracing::error!("Vaultwarden Postgres connection closed: {e}");
+            }
+        });
+        Ok(client)
+    }
+}
+
 pub enum VwDb {
     Sqlite(Arc<Mutex<rusqlite::Connection>>),
-    Postgres(Client),
+    Postgres(Arc<PgLink>),
 }
 
 impl VwDb {
@@ -95,15 +122,11 @@ impl VwDb {
     /// `postgres://` / `postgresql://` URL.
     pub async fn connect(url: &str) -> AppResult<Self> {
         if url.starts_with("postgres://") || url.starts_with("postgresql://") {
-            let (client, connection) = tokio_postgres::connect(url, NoTls)
-                .await
-                .map_err(|e| AppError::DatabaseError(format!("Vaultwarden Postgres connect failed: {e}")))?;
-            tokio::spawn(async move {
-                if let Err(e) = connection.await {
-                    tracing::error!("Vaultwarden Postgres connection closed: {e}");
-                }
-            });
-            return Ok(VwDb::Postgres(client));
+            let client = PgLink::open(url).await?;
+            return Ok(VwDb::Postgres(Arc::new(PgLink {
+                url: url.to_string(),
+                client: tokio::sync::Mutex::new(Some(client)),
+            })));
         }
 
         let path = url
@@ -160,14 +183,32 @@ impl VwDb {
                 .await
                 .map_err(|e| AppError::DatabaseError(e.to_string()))?
             }
-            VwDb::Postgres(client) => {
+            VwDb::Postgres(link) => {
                 let sql = Self::pg_sql(sql);
                 let refs: Vec<&(dyn ToSql + Sync)> =
                     params.iter().map(|v| v as &(dyn ToSql + Sync)).collect();
-                client
-                    .execute(&sql, &refs)
-                    .await
-                    .map_err(|e| AppError::DatabaseError(format!("{e} — {sql}")))
+                let mut guard = link.client.lock().await;
+                let mut retried = false;
+                loop {
+                    if guard.is_none() {
+                        *guard = Some(PgLink::open(&link.url).await?);
+                    }
+                    let executed = {
+                        let client = guard.as_ref().expect("client is present");
+                        client.execute(&sql, &refs).await
+                    };
+                    match executed {
+                        Ok(n) => return Ok(n),
+                        Err(e) if !retried && e.is_closed() => {
+                            tracing::warn!(
+                                "Vaultwarden Postgres connection was closed ({e}) — reconnecting"
+                            );
+                            retried = true;
+                            *guard = None;
+                        }
+                        Err(e) => return Err(AppError::DatabaseError(format!("{e} — {sql}"))),
+                    }
+                }
             }
         }
     }
@@ -218,14 +259,33 @@ impl VwDb {
                 .await
                 .map_err(|e| AppError::DatabaseError(e.to_string()))?
             }
-            VwDb::Postgres(client) => {
+            VwDb::Postgres(link) => {
                 let sql = Self::pg_sql(sql);
                 let refs: Vec<&(dyn ToSql + Sync)> =
                     params.iter().map(|v| v as &(dyn ToSql + Sync)).collect();
-                let rows = client
-                    .query(&sql, &refs)
-                    .await
-                    .map_err(|e| AppError::DatabaseError(format!("{e} — {sql}")))?;
+                let mut guard = link.client.lock().await;
+                let mut retried = false;
+                let rows = loop {
+                    if guard.is_none() {
+                        *guard = Some(PgLink::open(&link.url).await?);
+                    }
+                    let fetched = {
+                        let client = guard.as_ref().expect("client is present");
+                        client.query(&sql, &refs).await
+                    };
+                    match fetched {
+                        Ok(rows) => break rows,
+                        Err(e) if !retried && e.is_closed() => {
+                            tracing::warn!(
+                                "Vaultwarden Postgres connection was closed ({e}) — reconnecting"
+                            );
+                            retried = true;
+                            *guard = None;
+                        }
+                        Err(e) => return Err(AppError::DatabaseError(format!("{e} — {sql}"))),
+                    }
+                };
+                drop(guard);
                 let mut out = Vec::with_capacity(rows.len());
                 for row in rows {
                     let mut vals = Vec::with_capacity(row.len());
