@@ -51,6 +51,18 @@ pub const BYPASS_PARAM: &str = "autologin";
 /// Marks the injected element so a second injection is detectable.
 pub const BOOTSTRAP_ID: &str = "vwml-autologin";
 
+/// Where the web vault keeps the device identifier it sends as
+/// `deviceIdentifier` (`AppIdService`, global state `applicationId` + key
+/// `appId`). The script falls back to the shape of the value if this moves.
+pub const APP_ID_STORAGE_KEY: &str = "global_applicationId_appId";
+
+/// Where the web vault reads the pre-SSO account email back after the IdP
+/// round-trip (`SsoLoginService.getSsoEmail()`: global state definition
+/// `ssoLogin`, key `ssoEmail`, stored as `global_<definition>_<key>`). The route
+/// parameter alone does not survive the redirect, so the value is written here
+/// before leaving the page.
+pub const SSO_EMAIL_STORAGE_KEY: &str = "global_ssoLogin_ssoEmail";
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum EntryDecision {
     /// Forward the request to Vaultwarden untouched.
@@ -118,15 +130,16 @@ fn attr_escape(value: &str) -> String {
 
 /// The bootstrap element. Fixed script body; the configuration travels in data
 /// attributes, so no value is ever interpolated into JavaScript.
-pub fn bootstrap_snippet(identifier: &str, auto_redirect: bool) -> String {
+pub fn bootstrap_snippet(identifier: &str, auto_redirect: bool, hint_path: Option<&str>) -> String {
     format!(
-        r##"<script id="{id}" data-identifier="{identifier}" data-redirect="{redirect}">
+        r##"<script id="{id}" data-identifier="{identifier}" data-redirect="{redirect}" data-hint="{hint}">
 (function () {{
   "use strict";
   var el = document.getElementById("{id}");
   if (!el) {{ return; }}
   var identifier = el.getAttribute("data-identifier") || "";
   var auto = el.getAttribute("data-redirect") === "1";
+  var hint = el.getAttribute("data-hint") || "";
   var hash = window.location.hash || "";
   if (!identifier) {{ return; }}
   var enc = encodeURIComponent(identifier);
@@ -159,7 +172,69 @@ pub fn bootstrap_snippet(identifier: &str, auto_redirect: bool) -> String {
   function writeNum(key, value) {{
     try {{ window.sessionStorage.setItem(key, String(value)); }} catch (e) {{}}
   }}
-  var sso = function () {{ window.location.hash = "#/sso?identifier=" + enc; }};
+  // The web vault keys its own "remember this device" token by account email and
+  // only looks it up when the login already knows the email — which an SSO login
+  // never asks for, so the checkbox does nothing there. The page takes the email
+  // as a route parameter, so hand over the account this browser belongs to; the
+  // client then presents the token it already has. Nothing here can skip a
+  // factor: a browser without a token sends nothing and is asked, as before.
+  function startSso(email) {{
+    var url = "#/sso?identifier=" + enc;
+    if (email) {{
+      url += "&email=" + encodeURIComponent(email);
+      // The app re-reads this at the IdP callback — the route parameter is gone by
+      // then — and uses it to find the remember token it stored for that account.
+      // The state layer stores this value verbatim (`deserializer: e => e`).
+      try {{ window.localStorage.setItem("{sso_email_key}", email); }} catch (e) {{}}
+    }}
+    window.location.hash = url;
+  }}
+  var sso = function () {{
+    if (!hint) {{ startSso(""); return; }}
+    var appId = "";
+    // The state layer stores some values JSON-encoded, so the raw string can be
+    // a quoted UUID — unwrap JSON strings and objects with a value field first.
+    function unwrap(raw) {{
+      var text = String(raw || "").trim();
+      if (!text) {{ return ""; }}
+      var first = text.charAt(0);
+      if (first === "{{" || first === "[") {{
+        try {{ var obj = JSON.parse(text); if (obj && obj.value) {{ text = String(obj.value); }} }} catch (e) {{}}
+      }}
+      if (text.charAt(0) === '"') {{
+        try {{ text = String(JSON.parse(text)); }} catch (e) {{ text = text.replace(/^"|"$/g, ""); }}
+      }}
+      return text.trim();
+    }}
+    try {{
+      appId = unwrap(window.localStorage.getItem("{app_id_key}"));
+      if (!appId) {{
+        // The storage key carries a namespace prefix that has changed between
+        // releases; the value is a UUID, so fall back to its shape.
+        for (var i = 0; i < window.localStorage.length; i++) {{
+          var key = window.localStorage.key(i) || "";
+          if (key.indexOf("appId") === -1) {{ continue; }}
+          var candidate = unwrap(window.localStorage.getItem(key));
+          if (candidate.length === 36 && candidate.split("-").length === 5) {{ appId = candidate; break; }}
+        }}
+      }}
+    }} catch (e) {{}}
+    if (!appId) {{ startSso(""); return; }}
+    var settled = false;
+    var settle = function (email) {{
+      if (settled) {{ return; }}
+      settled = true;
+      startSso(email || "");
+    }};
+    // A slow or absent answer must never hold the login back.
+    var timer = setTimeout(function () {{ settle(""); }}, 1200);
+    try {{
+      fetch(hint + "?device=" + encodeURIComponent(appId), {{ credentials: "same-origin" }})
+        .then(function (r) {{ return r.ok ? r.json() : null; }})
+        .then(function (body) {{ clearTimeout(timer); settle(body && body.email); }})
+        .catch(function () {{ clearTimeout(timer); settle(""); }});
+    }} catch (e) {{ clearTimeout(timer); settle(""); }}
+  }};
   var guard = function (act) {{
     var last = readNum(atKey);
     if (Date.now() - last > 60000) {{ writeNum(nKey, 0); }}
@@ -220,16 +295,24 @@ pub fn bootstrap_snippet(identifier: &str, auto_redirect: bool) -> String {
         id = BOOTSTRAP_ID,
         identifier = attr_escape(identifier),
         redirect = if auto_redirect { "1" } else { "0" },
+        hint = attr_escape(hint_path.unwrap_or("")),
+        app_id_key = APP_ID_STORAGE_KEY,
+        sso_email_key = SSO_EMAIL_STORAGE_KEY,
     )
 }
 
 /// Append the bootstrap to an HTML document. Returns `None` when there is
 /// nothing to do (already injected, or not a document we can place it in).
-pub fn inject_bootstrap(html: &str, identifier: &str, auto_redirect: bool) -> Option<String> {
+pub fn inject_bootstrap(
+    html: &str,
+    identifier: &str,
+    auto_redirect: bool,
+    hint_path: Option<&str>,
+) -> Option<String> {
     if html.contains(BOOTSTRAP_ID) {
         return None;
     }
-    let snippet = bootstrap_snippet(identifier, auto_redirect);
+    let snippet = bootstrap_snippet(identifier, auto_redirect, hint_path);
     let lower = html.to_ascii_lowercase();
     let at = lower
         .rfind("</body>")
@@ -254,7 +337,7 @@ mod tests {
 
     #[test]
     fn the_login_form_is_redirected_back_to_the_idp() {
-        let snippet = bootstrap_snippet("SINPRO_RS", false);
+        let snippet = bootstrap_snippet("SINPRO_RS", false, None);
         // Even without the auto-redirect flag, #/login is sent to the IdP: the
         // password form cannot succeed under SSO_ONLY.
         assert!(snippet.contains("hash === \"#/login\""));
@@ -330,23 +413,23 @@ mod tests {
 
     #[test]
     fn snippet_carries_the_decision_in_attributes_not_in_javascript() {
-        let s = bootstrap_snippet("lag0", true);
+        let s = bootstrap_snippet("lag0", true, None);
         assert!(s.contains(r#"data-identifier="lag0""#));
         assert!(s.contains(r#"data-redirect="1""#));
         assert!(!s.contains("lag0\" +") && !s.contains("var identifier = \"lag0\""));
-        assert!(bootstrap_snippet("lag0", false).contains(r#"data-redirect="0""#));
+        assert!(bootstrap_snippet("lag0", false, None).contains(r#"data-redirect="0""#));
     }
 
     #[test]
     fn snippet_escapes_a_hostile_identifier() {
-        let s = bootstrap_snippet("a\"b<c>", true);
+        let s = bootstrap_snippet("a\"b<c>", true, None);
         assert!(s.contains(r#"data-identifier="a&quot;b&lt;c&gt;""#));
     }
 
     #[test]
     fn injection_lands_before_the_closing_body() {
         let html = "<html><body><app-root></app-root></body></html>";
-        let out = inject_bootstrap(html, "lag0", true).unwrap();
+        let out = inject_bootstrap(html, "lag0", true, None).unwrap();
         assert!(out.ends_with("</body></html>"));
         assert!(out.contains(BOOTSTRAP_ID));
         assert!(out.find(BOOTSTRAP_ID) < out.find("</body>"));
@@ -355,9 +438,28 @@ mod tests {
     #[test]
     fn injection_is_idempotent_and_falls_back_to_end_of_document() {
         let html = "<html><app-root></app-root></html>";
-        let once = inject_bootstrap(html, "lag0", true).unwrap();
+        let once = inject_bootstrap(html, "lag0", true, None).unwrap();
         assert!(once.ends_with("</html>"));
-        assert!(inject_bootstrap(&once, "lag0", true).is_none());
+        assert!(inject_bootstrap(&once, "lag0", true, None).is_none());
+    }
+
+    /// The account hint is what makes Vaultwarden's own remember token usable on
+    /// an SSO login: the page needs the email to find the token it already holds.
+    #[test]
+    fn the_account_hint_never_blocks_the_login() {
+        let s = bootstrap_snippet("lag0", true, Some("/vwml/remember-hint"));
+        assert!(s.contains("data-hint=\"/vwml/remember-hint\""));
+        assert!(s.contains("global_applicationId_appId"), "device identifier key");
+        assert!(s.contains("&email="), "the email travels as a route parameter");
+        assert!(s.contains("1200"), "the lookup has a bounded wait");
+        assert!(s.contains("setTimeout"), "and cannot hold the redirect");
+        assert!(s.contains("split(\"-\")"), "fallback matches the value shape");
+        assert!(s.contains("JSON.parse"), "the state layer may wrap the value in JSON");
+        assert!(s.contains("global_ssoLogin_ssoEmail"), "the account email survives the redirect");
+        // Feature off: the attribute is empty and the script never asks.
+        let off = bootstrap_snippet("lag0", true, None);
+        assert!(off.contains("data-hint=\"\""), "no path, no attribute value");
+        assert!(off.contains("if (!hint)"));
     }
 
     /// The behaviour that keeps desktop/extension SSO working: the script only
@@ -365,7 +467,7 @@ mod tests {
     /// IdP callback.
     #[test]
     fn script_guards_client_flows() {
-        let s = bootstrap_snippet("lag0", true);
+        let s = bootstrap_snippet("lag0", true, None);
         assert!(s.contains("#/sso-callback"));
         assert!(s.contains("identifier="));
         assert!(s.contains("data-redirect"));

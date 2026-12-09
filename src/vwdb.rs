@@ -348,6 +348,26 @@ impl VwDb {
         }))
     }
 
+    /// The account email behind a device that already holds a live 2FA remember
+    /// token, or `None`. Only the email leaves this query: the token itself stays
+    /// where Vaultwarden keeps it, and only the client that earned it can present
+    /// it.
+    pub async fn email_for_remember_device(&self, device: &str) -> AppResult<Option<String>> {
+        let rows = self
+            .query(
+                "SELECT u.email FROM devices d \
+                 JOIN users u ON u.uuid = d.user_uuid \
+                 WHERE lower(d.uuid) = lower(?) AND COALESCE(d.twofactor_remember, '') <> ''",
+                &[Val::S(device.to_string())],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .next()
+            .map(|row| col_str(&row, 0))
+            .filter(|email| !email.is_empty()))
+    }
+
     // --- Organisations ---
 
     pub async fn ensure_org(&self, uuid: &str, name: &str, billing_email: &str) -> AppResult<()> {
