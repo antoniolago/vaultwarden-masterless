@@ -54,6 +54,9 @@ config:
   autoSsoEnabled: "false"
   # Free-form identifier used for the SSO state / `domain_hint`.
   autoSsoIdentifier: "vaultwarden"
+  # Answer /vwml/remember-hint so an SSO login can reuse the browser's own
+  # "remember this device" token (docs/SSO_REMEMBER_DEVICE.md).
+  ssoEmailHint: "true"
   # Group-driven organisation/collection provisioning, as a JSON string
   # (see docs/AUTO_SSO_AND_GROUP_PROVISIONING.md). Empty = disabled.
   provisioningConfig: ""

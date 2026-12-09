@@ -10,6 +10,7 @@ mod errors;
 mod models;
 mod provisioning;
 mod proxy;
+mod remember_hint;
 mod version_probe;
 mod vwdb;
 
@@ -109,6 +110,23 @@ async fn main() -> anyhow::Result<()> {
         None => None,
     };
 
+    // The remember hint answers one question — "which account is this browser?" —
+    // from Vaultwarden's own database. Optional: without a URL (or with the
+    // feature off) it answers 404 and logins behave exactly as before.
+    let vw_db = match &config.vw_database_url {
+        Some(url) if config.sso_email_hint => match vwdb::VwDb::connect(url).await {
+            Ok(db) => {
+                tracing::info!("SSO remember hint ENABLED — /vwml/remember-hint answers for known devices");
+                Some(Arc::new(db))
+            }
+            Err(e) => {
+                tracing::warn!("SSO remember hint disabled: cannot reach the Vaultwarden database: {e}");
+                None
+            }
+        },
+        _ => None,
+    };
+
     let bind_host = config.host.clone();
     let bind_port = config.port;
 
@@ -126,6 +144,7 @@ async fn main() -> anyhow::Result<()> {
         sso_cookies: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         vw_version: tokio::sync::Mutex::new(None),
         provisioning: provisioner,
+        vw_db,
     });
 
     // Detect which Vaultwarden we are actually in front of, and keep re-checking:
@@ -257,6 +276,11 @@ async fn main() -> anyhow::Result<()> {
             .app_data(app_state.clone())
             .route("/alive", web::get().to(api::alive))
             .route("/version", web::get().to(api::version))
+            .service(
+                web::resource(remember_hint::PATH)
+                    .wrap(Governor::new(&governor_conf))
+                    .route(web::get().to(remember_hint::handle)),
+            )
             .service(
                 web::scope("/user-keys")
                     .wrap(Governor::new(&governor_conf))

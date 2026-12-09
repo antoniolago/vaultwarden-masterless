@@ -28,6 +28,9 @@ pub struct AppState {
     pub vw_version: Mutex<Option<String>>,
     /// Group-driven organisation/collection provisioning (optional).
     pub provisioning: Option<std::sync::Arc<crate::provisioning::Provisioner>>,
+    /// Vaultwarden's database, when a URL is configured. Only the remember hint
+    /// reads it, and only to answer with an account email.
+    pub vw_db: Option<std::sync::Arc<crate::vwdb::VwDb>>,
 }
 
 // GET /alive — health check
