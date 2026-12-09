@@ -4,7 +4,7 @@
 
 </div>
 
-**Vaultwarden without a master password.** Users log in through SSO; their vault
+**[Vaultwarden](https://github.com/dani-garcia/vaultwarden) without a master password.** Users log in through SSO; their vault
 encryption keys live server-side, so there is no master password, only your SSO (and MFA, which is more important without a master password than ever).
 
 > [!WARNING]
@@ -17,9 +17,7 @@ encryption keys live server-side, so there is no master password, only your SSO 
 ![Opening the vault: straight to the identity provider, then the unlocked vault — then F5 with the session dropped, which costs a redirect, not a master password](./docs/assets/login.gif)
 
 <sub>Recorded from the real stack by [`e2e-tests/record-login-gif.sh`](./e2e-tests/record-login-gif.sh)
-(Keycloak + Vaultwarden + this proxy, `SSO_ONLY=true`). The last beat drops the
-app session and keeps the IdP one, then reloads: re-authentication is the redirect
-you see, still with nothing typed.</sub>
+(Keycloak + Vaultwarden + this proxy, `SSO_ONLY=true`). Access via Keycloak, the vault loads, then refresh page to prove SSO works.</sub>
 
 ## How it works
 
