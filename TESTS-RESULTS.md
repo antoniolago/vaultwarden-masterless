@@ -5,8 +5,9 @@ this branch; nothing here is projected or assumed.
 
 ## Unit tests
 
-`cargo test --lib` — **86 passed, 0 failed** (24.8 s). Eight of them are new and cover the trusted-device
-surface:
+`cargo test --lib` — **78 passed, 0 failed** (21.2 s) on this branch, and **86 passed, 0 failed** on the
+deployment lineage, which also carries the admin-panel tests. Eight of them are new and cover the
+trusted-device surface:
 
 | test | what it pins down |
 |---|---|
@@ -19,9 +20,10 @@ surface:
 | `trusted_device::tests::cookie_value_finds_only_our_cookie` | `VWML_TRUSTED_DEVICE` is parsed out of a cookie header, empty values ignored |
 | `trusted_device::tests::a_remember_token_from_another_issuer_is_not_ours` | a token that is not signed by Vaultwarden for this domain is refused |
 
-Also updated: the three integration tests that build a `Config` literal (`tests/auto_sso.rs`,
-`tests/integration_tests.rs`, and — on the deployment lineage — `tests/admin_access.rs`) gained the new
-`trusted_device_days` field. Without that the test crates do not compile.
+Also updated: the integration tests that build a `Config` literal (`tests/auto_sso.rs` and
+`tests/integration_tests.rs`, plus `tests/admin_access.rs` on the deployment lineage) gained the new
+`trusted_device_days` field. Without that the test crates do not compile — `cargo test --lib` alone would
+not have caught it.
 
 ## Static checks
 
