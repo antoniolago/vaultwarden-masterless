@@ -77,6 +77,7 @@ fn state(upstream: &str, auto_sso: bool, identifier: &str) -> web::Data<AppState
         auto_sso_enabled: auto_sso,
         auto_sso_identifier: identifier.into(),
         provisioning: None,
+        trusted_device_days: 30,
     };
 
     web::Data::new(AppState {

@@ -57,6 +57,11 @@ config:
   # Group-driven organisation/collection provisioning, as a JSON string
   # (see docs/AUTO_SSO_AND_GROUP_PROVISIONING.md). Empty = disabled.
   provisioningConfig: ""
+  # Days the proxy honours 2FA "remember this device" on SSO logins, where
+  # Bitwarden clients cannot present Vaultwarden's own remember token. "0"
+  # disables the feature. Needs provisioningConfig (it carries the Vaultwarden
+  # database URL). See docs/TRUSTED_DEVICES.md.
+  trustedDeviceDays: "30"
 
   # URL of the compatibility matrix returned by GET /version (status_url)
   compatStatusUrl: "https://git.lag0.com.br/antoniolago/vaultwarden-masterless/blob/main/COMPATIBILITY.md"

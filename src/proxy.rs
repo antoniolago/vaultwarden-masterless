@@ -44,7 +44,7 @@ pub async fn proxy_handler(
     }
 
     // Consume body as bytes for HTTP processing
-    let body = match body.to_bytes().await {
+    let mut body = match body.to_bytes().await {
         Ok(b) => b,
         Err(e) => {
             tracing::error!("Proxy body read error: {e}");
@@ -119,6 +119,30 @@ pub async fn proxy_handler(
                     Err(_) => tracing::warn!("provisioning timed out for {}", user.user_id),
                 }
             }
+        }
+    }
+
+    // Trusted device: an SSO login cannot carry Vaultwarden's own 30-day 2FA
+    // memory token (the client only looks one up when the flow collected an
+    // email, and the identifier flow never does). When this browser already
+    // completed a second factor, fill the token in: the cookie is the proof and
+    // the row in Vaultwarden is the authority. See src/trusted_device.rs.
+    let mut trusted_device: Option<String> = None;
+    let mut token_request = false;
+    if path_lower == "/identity/connect/token"
+        && req.method() == actix_web::http::Method::POST
+    {
+        token_request = true;
+        let cookie_header = req
+            .headers()
+            .get("cookie")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        if let Some(prepared) =
+            crate::trusted_device::prepare_request(&state, cookie_header, &body).await
+        {
+            body = web::Bytes::from(prepared.body);
+            trusted_device = Some(prepared.device_uuid);
         }
     }
 
@@ -273,6 +297,25 @@ pub async fn proxy_handler(
         }
     };
 
+    // A successful login that answers with a remember token is the one moment the
+    // proxy can bind this browser to the device — it also means the second factor
+    // was just proved. A rejection of the token we filled in means the trust is
+    // gone (2FA changed, row cleared), so the cookie goes with it.
+    let mut trusted_cookie: Option<Cookie<'static>> = None;
+    if token_request {
+        if status.is_success() {
+            trusted_cookie =
+                crate::trusted_device::remember_cookie(&state, &body, &resp_body, is_https);
+        } else if status.is_client_error() && trusted_device.is_some() {
+            let cookie_header = req
+                .headers()
+                .get("cookie")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            trusted_cookie = crate::trusted_device::forget(&state, cookie_header);
+        }
+    }
+
     // Determine if we need to patch the response
     let request_path = &request_path_lower;
     let user_keys_url = &state.config.user_keys_url;
@@ -381,6 +424,10 @@ pub async fn proxy_handler(
                 response.insert_header((key.as_str(), v));
             }
         }
+    }
+
+    if let Some(cookie) = trusted_cookie {
+        response.cookie(cookie);
     }
 
     // Inject the auto-SSO bootstrap into the web vault document. Done after the

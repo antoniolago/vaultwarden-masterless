@@ -48,6 +48,11 @@ pub struct Config {
     pub auto_sso_identifier: String,
     /// Group-driven organisation/collection provisioning (JSON config).
     pub provisioning: Option<crate::provisioning::ProvisioningConfig>,
+    /// How long the proxy honours "remember this device for 30 days" on SSO
+    /// logins (0 = disabled). Bitwarden clients cannot send Vaultwarden's own
+    /// remember token when the SSO flow never collects an email, so the proxy
+    /// keeps its own device credential — see `src/trusted_device.rs`.
+    pub trusted_device_days: u64,
 }
 
 impl Config {
@@ -107,6 +112,15 @@ impl Config {
                         .map_err(|e| anyhow::anyhow!("PROVISIONING_CONFIG is not valid JSON: {e}"))?,
                 ),
                 _ => None,
+            },
+            // Mirrors Vaultwarden's own TWO_FACTOR_REMEMBER_DAYS (30 by default).
+            // It only shines through on SSO logins, where the client cannot send
+            // the remember token it was given.
+            trusted_device_days: match env::var("TRUSTED_DEVICE_DAYS") {
+                Ok(raw) if !raw.trim().is_empty() => raw.trim().parse::<u64>().map_err(|e| {
+                    anyhow::anyhow!("TRUSTED_DEVICE_DAYS is not a number of days: {e}")
+                })?,
+                _ => 30,
             },
         })
     }

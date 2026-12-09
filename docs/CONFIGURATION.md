@@ -18,6 +18,7 @@ copy. This page explains what each one decides.
 | `AUTO_SSO_ENABLED` | Send the web vault entry point straight into `/#/sso?identifier=…`; with `SSO_ONLY=true` the Vaultwarden login screen never appears | `false` |
 | `AUTO_SSO_IDENTIFIER` | Identifier used by that redirect | `vaultwarden` |
 | `PROVISIONING_CONFIG` | JSON: IdP group → organisation / collection mapping. See [AUTO_SSO_AND_GROUP_PROVISIONING.md](./AUTO_SSO_AND_GROUP_PROVISIONING.md) | *(empty — disabled)* |
+| `TRUSTED_DEVICE_DAYS` | Days an SSO login may skip 2FA on a device that already passed it (`0` = off). Needs `PROVISIONING_CONFIG` (it carries the Vaultwarden database URL). See [TRUSTED_DEVICES.md](./TRUSTED_DEVICES.md) | `30` |
 | `DOMAIN` | Public URL, used by the auto-SSO cookie and by `/version` | *(empty)* |
 | `TLS_CERT_FILE` / `TLS_KEY_FILE` | Serve HTTPS directly instead of behind a terminator | *(empty — plain HTTP)* |
 | `LOG_LEVEL` | `trace` / `debug` / `info` / `warn` / `error` | `info` |

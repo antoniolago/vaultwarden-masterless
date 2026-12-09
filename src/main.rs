@@ -10,6 +10,7 @@ mod errors;
 mod models;
 mod provisioning;
 mod proxy;
+mod trusted_device;
 mod version_probe;
 mod vwdb;
 
@@ -108,6 +109,23 @@ async fn main() -> anyhow::Result<()> {
         }
         None => None,
     };
+
+    // Trusted devices ("remember this device for 30 days") need the Vaultwarden
+    // database to read the remember token Vaultwarden issued — the same URL the
+    // provisioning config carries. Say so instead of silently doing nothing.
+    if config.trusted_device_days > 0 {
+        if provisioner.is_some() {
+            tracing::info!(
+                "Trusted devices ENABLED — SSO logins may skip 2FA for up to {} day(s) once a device has completed it",
+                config.trusted_device_days
+            );
+        } else {
+            tracing::warn!(
+                "TRUSTED_DEVICE_DAYS={} but PROVISIONING_CONFIG is not configured: the Vaultwarden database URL lives there, so trusted devices stay off",
+                config.trusted_device_days
+            );
+        }
+    }
 
     let bind_host = config.host.clone();
     let bind_port = config.port;

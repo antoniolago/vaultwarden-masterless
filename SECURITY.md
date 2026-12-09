@@ -29,6 +29,24 @@ purpose:
 
 These are design consequences, not bugs — but they are the reason this is experimental.
 
+## Trusted devices (2FA "remember this device")
+
+Bitwarden clients cannot present Vaultwarden's 30-day remember token on an SSO login, so the
+proxy keeps its own device credential: a random secret in an `HttpOnly` cookie, stored **hashed**
+and bound to the Vaultwarden device that actually completed the second factor. The proxy only fills
+the token in when that cookie matches **and** Vaultwarden still holds a live remember token for the
+same device and account — it never trusts the client-supplied `deviceIdentifier` on its own, and it
+clears the cookie the moment Vaultwarden rejects it.
+
+Consequences worth knowing before enabling it:
+
+- a device that completed the second factor can skip it for `TRUSTED_DEVICE_DAYS` (default 30);
+- the trust lives in the proxy's SQLite next to the vault keys, so the same backup/secret handling
+  applies;
+- revoking every device is `TRUSTED_DEVICE_DAYS=0` plus a restart, or `DELETE FROM trusted_devices;`.
+
+Details, requirements and the revocation paths: [docs/TRUSTED_DEVICES.md](docs/TRUSTED_DEVICES.md).
+
 ## Reporting a vulnerability
 
 Please report suspected vulnerabilities privately rather than opening a public issue:

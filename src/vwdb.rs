@@ -288,6 +288,25 @@ impl VwDb {
         }))
     }
 
+    // --- Devices ---
+
+    /// `devices.twofactor_remember` values for a device UUID: the JWT that skips
+    /// 2FA. Usually one row; the caller still has to verify the token (its `sub`
+    /// is the device, its `user_uuid` the account) and its expiry.
+    pub async fn device_remember_tokens(&self, device_uuid: &str) -> AppResult<Vec<(String, String)>> {
+        let rows = self
+            .query(
+                "SELECT user_uuid, twofactor_remember FROM devices \
+                 WHERE uuid = ? AND twofactor_remember IS NOT NULL AND twofactor_remember <> ''",
+                &[Val::S(device_uuid.to_string())],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (col_str(&r, 0), col_str(&r, 1)))
+            .collect())
+    }
+
     // --- Organisations ---
 
     pub async fn ensure_org(&self, uuid: &str, name: &str, billing_email: &str) -> AppResult<()> {

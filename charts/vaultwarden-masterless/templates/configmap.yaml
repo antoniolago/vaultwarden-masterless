@@ -31,6 +31,7 @@ data:
   AUTO_SSO_IDENTIFIER: {{ .Values.config.autoSsoIdentifier | default "vaultwarden" | quote }}
   {{- if .Values.config.provisioningConfig }}
   PROVISIONING_CONFIG: {{ .Values.config.provisioningConfig | quote }}
+  TRUSTED_DEVICE_DAYS: {{ .Values.config.trustedDeviceDays | default "30" | quote }}
   {{- end }}
   {{- if .Values.config.syntheticOrgName }}
   SYNTHETIC_ORG_NAME: {{ .Values.config.syntheticOrgName | quote }}

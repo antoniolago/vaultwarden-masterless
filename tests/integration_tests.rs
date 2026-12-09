@@ -98,7 +98,8 @@ fn build_app_state_for_vw(
         allow_key_replacement: false,
         auto_sso_enabled: false,
         auto_sso_identifier: "vaultwarden".to_string(),
-        provisioning: None,    };
+        provisioning: None,
+        trusted_device_days: 30,    };
 
     web::Data::new(AppState {
         db: Arc::new(db),

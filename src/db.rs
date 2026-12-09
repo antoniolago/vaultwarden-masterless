@@ -74,7 +74,21 @@ impl Database {
                 public_key_sha TEXT NOT NULL,
                 updated_at    TEXT NOT NULL,
                 PRIMARY KEY (org_uuid, user_uuid)
-            );",
+            );
+
+            -- Trusted devices: the 2FA remember-this-device credential for
+            -- SSO logins. The cookie value is stored hashed, bound to the
+            -- Vaultwarden device that completed the second factor. See
+            -- src/trusted_device.rs for why the client cannot carry this itself.
+            CREATE TABLE IF NOT EXISTS trusted_devices (
+                token_hash    TEXT PRIMARY KEY NOT NULL,
+                device_uuid   TEXT NOT NULL,
+                expires_at    INTEGER NOT NULL,
+                created_at    TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS trusted_devices_device
+                ON trusted_devices (device_uuid);",
         )
         .map_err(|e| AppError::DatabaseError(format!("Migration failed: {e}")))?;
         Ok(())
@@ -356,6 +370,69 @@ impl Database {
         )
         .map_err(|e| AppError::DatabaseError(format!("Insert membership key failed: {e}")))?;
         Ok(())
+    }
+
+    // --- Trusted devices (2FA "remember this device") ---
+
+    /// Store a new device secret, replacing any secret this device already had:
+    /// one device, one live cookie.
+    pub fn put_trusted_device(
+        &self,
+        token_hash: &str,
+        device_uuid: &str,
+        expires_at: i64,
+    ) -> AppResult<()> {
+        let conn = self.conn.lock().map_err(|e| AppError::DatabaseError(e.to_string()))?;
+        let now = format_datetime(&Utc::now().naive_utc());
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| AppError::DatabaseError(format!("Transaction failed: {e}")))?;
+        tx.execute(
+            "DELETE FROM trusted_devices WHERE device_uuid = ?1",
+            params![device_uuid],
+        )
+        .map_err(|e| AppError::DatabaseError(format!("Delete trusted device failed: {e}")))?;
+        tx.execute(
+            "INSERT INTO trusted_devices (token_hash, device_uuid, expires_at, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![token_hash, device_uuid, expires_at, &now],
+        )
+        .map_err(|e| AppError::DatabaseError(format!("Insert trusted device failed: {e}")))?;
+        tx.commit()
+            .map_err(|e| AppError::DatabaseError(format!("Commit failed: {e}")))?;
+        Ok(())
+    }
+
+    /// `(device_uuid, expires_at)` for a presented secret, if it is known.
+    pub fn get_trusted_device(&self, token_hash: &str) -> AppResult<Option<(String, i64)>> {
+        let conn = self.conn.lock().map_err(|e| AppError::DatabaseError(e.to_string()))?;
+        let mut stmt = conn
+            .prepare("SELECT device_uuid, expires_at FROM trusted_devices WHERE token_hash = ?1")
+            .map_err(|e| AppError::DatabaseError(format!("Prepare failed: {e}")))?;
+        let result = stmt
+            .query_row(params![token_hash], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .map_err(|e| AppError::DatabaseError(format!("Query failed: {e}")))?;
+        Ok(result)
+    }
+
+    pub fn delete_trusted_device(&self, token_hash: &str) -> AppResult<()> {
+        let conn = self.conn.lock().map_err(|e| AppError::DatabaseError(e.to_string()))?;
+        conn.execute(
+            "DELETE FROM trusted_devices WHERE token_hash = ?1",
+            params![token_hash],
+        )
+        .map_err(|e| AppError::DatabaseError(format!("Delete trusted device failed: {e}")))?;
+        Ok(())
+    }
+
+    pub fn purge_expired_trusted_devices(&self, now: i64) -> AppResult<usize> {
+        let conn = self.conn.lock().map_err(|e| AppError::DatabaseError(e.to_string()))?;
+        conn.execute(
+            "DELETE FROM trusted_devices WHERE expires_at <= ?1",
+            params![now],
+        )
+        .map_err(|e| AppError::DatabaseError(format!("Purge trusted devices failed: {e}")))
     }
 }
 
