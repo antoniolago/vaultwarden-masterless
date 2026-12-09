@@ -53,11 +53,15 @@ pub struct Config {
     /// remember token when the SSO flow never collects an email, so the proxy
     /// keeps its own device credential — see `src/trusted_device.rs`.
     pub trusted_device_days: u64,
+    /// Vaultwarden's own database, where `devices.twofactor_remember` lives.
+    /// Falls back to `PROVISIONING_CONFIG.databaseUrl` when unset: same database,
+    /// and deployments that already provision should not configure it twice.
+    pub trusted_device_database_url: Option<String>,
 }
 
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
-        Ok(Config {
+        let mut config = Config {
             host: env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string()),
             port: env::var("PORT")
                 .unwrap_or_else(|_| "8484".to_string())
@@ -122,6 +126,22 @@ impl Config {
                 })?,
                 _ => 30,
             },
-        })
+            trusted_device_database_url: match env::var("TRUSTED_DEVICE_DATABASE_URL") {
+                Ok(raw) if !raw.trim().is_empty() => Some(raw.trim().to_string()),
+                _ => None,
+            },
+        };
+
+        // One database, one place to configure it: a deployment that already
+        // gave PROVISIONING_CONFIG a URL should not have to repeat it.
+        if config.trusted_device_database_url.is_none() {
+            config.trusted_device_database_url = config
+                .provisioning
+                .as_ref()
+                .map(|p| crate::provisioning::resolve_secret(&p.database_url))
+                .filter(|url| !url.trim().is_empty());
+        }
+
+        Ok(config)
     }
 }

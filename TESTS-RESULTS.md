@@ -56,9 +56,47 @@ second factor enrolled. The steps, and what to look for:
    - Vaultwarden clears `devices.twofactor_remember`.
    - Next login is challenged again; the proxy drops the cookie and the `trusted_devices` row.
 
+## Status: the end-to-end skip does not work yet (found by the demo stack, 2026-12-09)
+
+The feature was exercised against a real stack (Keycloak 26.3.4 + Vaultwarden 1.37.5 + this proxy,
+all in one podman pod, web vault 2026.10.1, a throwaway account with TOTP enabled). What works:
+
+* the checkbox does reach Vaultwarden — `devices.twofactor_remember` gets its 30-day JWT;
+* the proxy binds a device cookie on that login — `trusted device: bound device <uuid> for 2592000s`
+  and a row in `trusted_devices`;
+* the token request is form-encoded, which the module now parses (it used to assume JSON — the demo
+  caught that too).
+
+What does not work: the next SSO login still gets a 2FA challenge. Two independent reasons, both
+visible in the proxy's debug log:
+
+```
+trusted device: no device cookie for this login (cookies=["VW_ML_SSO_ATTEMPT"] has_code=true)
+trusted device: bind_code state=... code_len=110 bound=false
+```
+
+1. **The web vault's token POST does not carry our cookie.** It does send the proxy's own
+   `VW_ML_SSO_ATTEMPT` cookie, so the request is not credential-less — `VWML_TRUSTED_DEVICE`
+   specifically is not attached, even though it is in the browser's jar. Until that is understood (or
+   the credential is delivered some other way) the cookie cannot prove anything on that request.
+2. **The OAuth code does not bridge the two requests** as hoped: the code the app posts is minted by
+   Vaultwarden in the redirect that follows the IdP callback, and the binding recorded at
+   `/identity/connect/authorize` was not found when that code arrived (`bound=false`) — the
+   `state` seen at the callback is not the one the authorize navigation used.
+
+Consequences: no `TwoFactorToken` is ever injected, so PR #3 must not be merged as "2FA remembers the
+device", and the login GIF cannot be filmed — a recording would show the prompt coming back, which is
+exactly the bug. The options are a design decision, not a code fix:
+
+* deliver the device credential on a request the web vault *does* send cookies with (needs a second
+  look at what the client attaches where), or
+* accept the client-supplied `deviceIdentifier` as the binding (the "knows a device UUID" weakening
+  this design was built to avoid), or
+* put MFA in the identity provider, where "remember this device" already works.
+
 ## Filmed evidence (GIF)
 
-**Not recorded yet.** The repository's recorder (`e2e-tests/record-login-gif.sh`) films a single SSO
+**Not recorded, and it cannot be until the status above changes.** The repository's recorder (`e2e-tests/record-login-gif.sh`) films a single SSO
 login: it runs Keycloak and Vaultwarden in containers and the proxy as a **host process**, so it needs a
 host that can build and execute a binary for the same platform as the containers (Linux/WSL). It also has
 no second-factor scenario: enrolling TOTP for the throwaway account and filming "prompt once, then a

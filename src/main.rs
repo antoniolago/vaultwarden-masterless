@@ -110,22 +110,31 @@ async fn main() -> anyhow::Result<()> {
         None => None,
     };
 
-    // Trusted devices ("remember this device for 30 days") need the Vaultwarden
-    // database to read the remember token Vaultwarden issued — the same URL the
-    // provisioning config carries. Say so instead of silently doing nothing.
-    if config.trusted_device_days > 0 {
-        if provisioner.is_some() {
-            tracing::info!(
-                "Trusted devices ENABLED — SSO logins may skip 2FA for up to {} day(s) once a device has completed it",
-                config.trusted_device_days
-            );
-        } else {
+    // Trusted devices ("remember this device for 30 days") read the token
+    // Vaultwarden issued from its own database. Its own connection, so the
+    // feature does not depend on group provisioning being configured — and it is
+    // skipped loudly rather than silently when the database cannot be reached.
+    let trusted_device_db = match (&config.trusted_device_database_url, config.trusted_device_days) {
+        (Some(url), days) if days > 0 => match vwdb::VwDb::connect(url).await {
+            Ok(db) => {
+                tracing::info!(
+                    "Trusted devices ENABLED — an SSO login may skip 2FA for up to {days} day(s) on a device that already passed it"
+                );
+                Some(Arc::new(db))
+            }
+            Err(e) => {
+                tracing::error!("Trusted devices disabled: cannot reach the Vaultwarden database: {e}");
+                None
+            }
+        },
+        (_, 0) => None,
+        _ => {
             tracing::warn!(
-                "TRUSTED_DEVICE_DAYS={} but PROVISIONING_CONFIG is not configured: the Vaultwarden database URL lives there, so trusted devices stay off",
-                config.trusted_device_days
+                "TRUSTED_DEVICE_DAYS is set but neither TRUSTED_DEVICE_DATABASE_URL nor PROVISIONING_CONFIG.databaseUrl names the Vaultwarden database: trusted devices stay off"
             );
+            None
         }
-    }
+    };
 
     let bind_host = config.host.clone();
     let bind_port = config.port;
@@ -144,6 +153,8 @@ async fn main() -> anyhow::Result<()> {
         sso_cookies: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         vw_version: tokio::sync::Mutex::new(None),
         provisioning: provisioner,
+        trusted_device_db,
+        trusted_codes: tokio::sync::Mutex::new(std::collections::HashMap::new()),
     });
 
     // Detect which Vaultwarden we are actually in front of, and keep re-checking:

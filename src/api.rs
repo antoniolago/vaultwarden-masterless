@@ -28,6 +28,16 @@ pub struct AppState {
     pub vw_version: Mutex<Option<String>>,
     /// Group-driven organisation/collection provisioning (optional).
     pub provisioning: Option<std::sync::Arc<crate::provisioning::Provisioner>>,
+    /// Vaultwarden's database, when a URL is configured (`PROVISIONING_CONFIG` or
+    /// `TRUSTED_DEVICE_DATABASE_URL`). Only the trusted-device feature reads it.
+    pub trusted_device_db: Option<std::sync::Arc<crate::vwdb::VwDb>>,
+    /// SSO round-trips in flight, for trusted devices: `s:<state>` holds the
+    /// device cookie seen on the authorize navigation, `c:<code>` the same value
+    /// once the flow produced a code. The web vault's token POST carries no
+    /// cookies at all, so the code is the only thing that can carry the proof.
+    pub trusted_codes: tokio::sync::Mutex<
+        std::collections::HashMap<String, (String, std::time::Instant)>,
+    >,
 }
 
 // GET /alive — health check

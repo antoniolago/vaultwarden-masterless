@@ -4,22 +4,25 @@
 //! `devices.twofactor_remember`, handed to the client in the login response and
 //! expected back as `TwoFactorToken` with `TwoFactorProvider = 5` (Remember) on
 //! the following login. Bitwarden clients only look that token up **when they
-//! know the account email** (`buildTwoFactor(twoFactor, email)` →
+//! know the account email** (`buildTwoFactor(twoFactor, email)` ->
 //! `tokenService.getTwoFactorToken(email)`), and in an identifier-based SSO flow
-//! (`#/sso?identifier=…`) nobody types one. So with `SSO_ONLY=true` the token is
+//! (`#/sso?identifier=...`) nobody types one. So with `SSO_ONLY=true` the token is
 //! stored on every tick and never presented: the user is challenged on each
 //! load and the checkbox does nothing.
 //!
 //! The proxy cannot make the client send it, and it must not trust a
-//! client-supplied device identifier — that would turn the second factor into
+//! client-supplied device identifier - that would turn the second factor into
 //! "knows a device UUID". It issues its own credential instead: a random secret
 //! in an HttpOnly cookie, stored hashed in the masterless SQLite and bound to
 //! the device that actually completed the second factor. When that cookie
 //! matches, and Vaultwarden still holds a remember token for the same device,
 //! the proxy fills in the field the client could not. Both sides must agree:
 //! the cookie proves this browser passed 2FA, and the row in Vaultwarden proves
-//! the user has not changed 2FA since — Vaultwarden clears it on every 2FA
+//! the user has not changed 2FA since - Vaultwarden clears it on every 2FA
 //! change, so revocation is automatic.
+//!
+//! The token request itself is an OAuth2 form-encoded body (`grant_type=...`),
+//! not the JSON the rest of the API uses, so both shapes are parsed here.
 
 use actix_web::cookie::{time as cookie_time, Cookie, SameSite};
 use base64::Engine as _;
@@ -47,6 +50,111 @@ pub struct RememberClaims {
     pub exp: i64,
     pub sub: String,
     pub user_uuid: String,
+}
+
+/// The token request as the client sent it.
+///
+/// Bitwarden posts `application/x-www-form-urlencoded` (OAuth2), so `grant_type`
+/// and `deviceIdentifier` are hidden in a query-string-shaped body; a JSON body
+/// is accepted too, because that is what some clients and the tests use.
+#[derive(Debug, Clone)]
+pub enum TokenRequest {
+    Json(Value),
+    Form(Vec<(String, String)>),
+}
+
+impl TokenRequest {
+    pub fn parse(body: &[u8]) -> Option<Self> {
+        if let Ok(value @ Value::Object(_)) = serde_json::from_slice::<Value>(body) {
+            return Some(TokenRequest::Json(value));
+        }
+        let text = std::str::from_utf8(body).ok()?;
+        if !text.contains('=') {
+            return None;
+        }
+        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(text.as_bytes())
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        (!pairs.is_empty()).then_some(TokenRequest::Form(pairs))
+    }
+
+    /// Field lookup, case-insensitive: the server accepts `two_factor_token`,
+    /// `TwoFactorToken` and `twoFactorToken` alike.
+    pub fn field(&self, name: &str) -> Option<&str> {
+        match self {
+            TokenRequest::Json(value) => value
+                .as_object()?
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .and_then(|(_, value)| value.as_str()),
+            TokenRequest::Form(pairs) => pairs
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str()),
+        }
+    }
+
+    fn trim_field(&self, name: &str) -> Option<&str> {
+        self.field(name).map(str::trim).filter(|value| !value.is_empty())
+    }
+
+    fn device(&self) -> Option<&str> {
+        self.trim_field("deviceIdentifier")
+            .or_else(|| self.trim_field("device_identifier"))
+            .or_else(|| self.trim_field("DeviceIdentifier"))
+    }
+
+    fn two_factor_token(&self) -> Option<&str> {
+        self.trim_field("TwoFactorToken")
+            .or_else(|| self.trim_field("two_factor_token"))
+            .or_else(|| self.trim_field("twoFactorToken"))
+    }
+
+    /// The device this request may be completed for, or `None` when the proxy
+    /// must leave it alone: not an SSO callback, the client already sent a 2FA
+    /// token (it knows better), or no device to bind the decision to.
+    pub fn injection_candidate(&self) -> Option<&str> {
+        let grant = self
+            .trim_field("grant_type")
+            .or_else(|| self.trim_field("grantType"))?;
+        if !grant.eq_ignore_ascii_case("authorization_code") {
+            return None;
+        }
+        if self.two_factor_token().is_some() {
+            return None;
+        }
+        self.device()
+    }
+
+    /// The same request with the remembered token filled in.
+    pub fn with_remember_token(self, token: &str) -> Option<Vec<u8>> {
+        match self {
+            TokenRequest::Json(mut value) => {
+                let object = value.as_object_mut()?;
+                object.insert("TwoFactorToken".to_string(), json!(token));
+                object.insert("TwoFactorProvider".to_string(), json!(REMEMBER_PROVIDER));
+                serde_json::to_vec(&value).ok()
+            }
+            TokenRequest::Form(mut pairs) => {
+                pairs.retain(|(key, _)| {
+                    !key.eq_ignore_ascii_case("TwoFactorToken")
+                        && !key.eq_ignore_ascii_case("two_factor_token")
+                        && !key.eq_ignore_ascii_case("TwoFactorProvider")
+                        && !key.eq_ignore_ascii_case("two_factor_provider")
+                });
+                pairs.push(("TwoFactorToken".to_string(), token.to_string()));
+                pairs.push((
+                    "TwoFactorProvider".to_string(),
+                    REMEMBER_PROVIDER.to_string(),
+                ));
+                let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+                for (key, value) in &pairs {
+                    serializer.append_pair(key, value);
+                }
+                Some(serializer.finish().into_bytes())
+            }
+        }
+    }
 }
 
 /// A request the proxy completed on the client's behalf.
@@ -80,49 +188,65 @@ pub fn cookie_value(header: &str) -> Option<&str> {
     })
 }
 
-fn body_device(body: &Value) -> Option<&str> {
-    body.get("deviceIdentifier")
-        .or_else(|| body.get("DeviceIdentifier"))
-        .or_else(|| body.get("device_identifier"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|device| !device.is_empty())
+/// `?name=value` out of a query string (URL-decoded), without pulling in a
+/// parser for the two parameters this needs.
+pub fn query_param(query: Option<&str>, name: &str) -> Option<String> {
+    let query = query?;
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
 }
 
-fn body_two_factor_token(body: &Value) -> Option<&str> {
-    body.get("TwoFactorToken")
-        .or_else(|| body.get("twoFactorToken"))
-        .or_else(|| body.get("two_factor_token"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-}
+/// How long an SSO round-trip is allowed to take before its binding is dropped.
+const FLOW_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// The device this request may be completed for.
-///
-/// `None` means "leave the request alone": not an SSO callback, the client
-/// already sent a 2FA token (it knows better than the proxy), or the request
-/// does not name a device to bind the decision to.
-pub fn injection_candidate(body: &Value) -> Option<&str> {
-    let grant = body
-        .get("grant_type")
-        .or_else(|| body.get("grantType"))
-        .and_then(Value::as_str)?;
-    if !grant.eq_ignore_ascii_case("authorization_code") {
-        return None;
+/// Remember that this browser (the device cookie it presented) started an SSO
+/// flow whose `state` is the given one.
+pub async fn mark_authorize(state: &AppState, query: Option<&str>, cookie_header: &str) {
+    if state.config.trusted_device_days == 0 {
+        return;
     }
-    if body_two_factor_token(body).is_some() {
-        return None;
-    }
-    body_device(body)
+    let Some(cookie) = cookie_value(cookie_header) else {
+        return;
+    };
+    let Some(state_param) = query_param(query, "state") else {
+        return;
+    };
+    let mut flows = state.trusted_codes.lock().await;
+    flows.retain(|_, (_, at)| at.elapsed() < FLOW_TTL);
+    flows.insert(format!("s:{state_param}"), (cookie.to_string(), std::time::Instant::now()));
+    tracing::debug!("trusted device: authorize bound state={state_param}");
 }
 
-/// Add the remembered token to a token request.
-pub fn with_two_factor_token(mut body: Value, token: &str) -> Option<Vec<u8>> {
-    let object = body.as_object_mut()?;
-    object.insert("TwoFactorToken".to_string(), json!(token));
-    object.insert("TwoFactorProvider".to_string(), json!(REMEMBER_PROVIDER));
-    serde_json::to_vec(&body).ok()
+/// Vaultwarden answered the IdP callback with a redirect to the app carrying its
+/// own `code`: from here the code carries the binding, because the token POST that
+/// will present it has no cookies. (The `code` in the callback itself belongs to
+/// the IdP and never reaches the app, so this is called with the redirect's code.)
+pub async fn bind_code(state: &AppState, state_param: Option<&str>, code: &str) {
+    let Some(state_param) = state_param.map(str::to_string) else {
+        return;
+    };
+    let mut flows = state.trusted_codes.lock().await;
+    flows.retain(|_, (_, at)| at.elapsed() < FLOW_TTL);
+    let bound = if let Some((cookie, _)) = flows.remove(&format!("s:{state_param}")) {
+        flows.insert(format!("c:{code}"), (cookie, std::time::Instant::now()));
+        true
+    } else {
+        false
+    };
+    tracing::debug!("trusted device: bind_code state={state_param} code_len={} bound={bound}", code.len());
+}
+
+/// The device cookie behind this login: presented directly when the request has
+/// one, otherwise recovered from the OAuth code (`code` grants only), single use.
+async fn presented_cookie(state: &AppState, cookie_header: &str, code: Option<&str>) -> Option<String> {
+    if let Some(cookie) = cookie_value(cookie_header) {
+        return Some(cookie.to_string());
+    }
+    let code = code?;
+    let mut flows = state.trusted_codes.lock().await;
+    flows.retain(|_, (_, at)| at.elapsed() < FLOW_TTL);
+    flows.remove(&format!("c:{code}")).map(|(cookie, _)| cookie)
 }
 
 /// Verify a remember token against Vaultwarden's own key, issuer and expiry.
@@ -145,14 +269,32 @@ pub async fn prepare_request(
     if state.config.trusted_device_days == 0 {
         return None;
     }
-    let vwdb = state.provisioning.as_ref().map(|p| &p.db)?;
+    let vwdb = state.trusted_device_db.as_ref()?;
     let domain = state.config.domain.as_deref()?;
 
-    let json: Value = serde_json::from_slice(body).ok()?;
-    let device = injection_candidate(&json)?.to_string();
+    let request = TokenRequest::parse(body)?;
+    tracing::debug!(
+        "trusted device: token request grant={:?} device={:?} client_token={} cookie={}",
+        request.field("grant_type"),
+        request.device(),
+        request.two_factor_token().is_some(),
+        !cookie_header.is_empty()
+    );
+    let device = request.injection_candidate()?.to_string();
 
-    let presented = cookie_value(cookie_header)?;
-    let hash = hash_token(presented);
+    let Some(presented) = presented_cookie(state, cookie_header, request.field("code")).await else {
+        tracing::debug!(
+            "trusted device: no device cookie for this login (cookies={:?} has_code={})",
+            cookie_header
+                .split(';')
+                .filter_map(|pair| pair.split('=').next())
+                .map(str::trim)
+                .collect::<Vec<_>>(),
+            request.field("code").is_some()
+        );
+        return None;
+    };
+    let hash = hash_token(&presented);
     let (bound_device, expires_at) = state.db.get_trusted_device(&hash).ok()??;
 
     let now = chrono::Utc::now().timestamp();
@@ -164,7 +306,7 @@ pub async fn prepare_request(
     if bound_device != device {
         // A cookie for another device proves nothing about this one.
         tracing::warn!(
-            "trusted device: cookie is bound to {bound_device} but the login names {device} — not filling the token"
+            "trusted device: cookie is bound to {bound_device} but the login names {device} - not filling the token"
         );
         return None;
     }
@@ -181,7 +323,7 @@ pub async fn prepare_request(
             tracing::warn!("trusted device: remember token for {device} is not valid yet");
             continue;
         }
-        let body = with_two_factor_token(json, &token)?;
+        let body = request.with_remember_token(&token)?;
         tracing::info!(
             "trusted device: completed the 2FA step for device {device} from the stored remember token"
         );
@@ -196,7 +338,7 @@ pub async fn prepare_request(
 }
 
 /// Hand the browser the proxy's device secret after a login that answered with
-/// a remember token — the only moment a device can be bound. Any previous
+/// a remember token - the only moment a device can be bound. Any previous
 /// secret for the same device is dropped first: one device, one cookie.
 pub fn remember_cookie(
     state: &AppState,
@@ -210,8 +352,8 @@ pub fn remember_cookie(
     }
     let domain = state.config.domain.as_deref()?;
 
-    let request: Value = serde_json::from_slice(request_body).ok()?;
-    let device = body_device(&request)?.to_string();
+    let request = TokenRequest::parse(request_body)?;
+    let device = request.device()?.to_string();
 
     let response: Value = serde_json::from_slice(response_body).ok()?;
     let issued = response
@@ -228,7 +370,7 @@ pub fn remember_cookie(
     }
     if claims.sub != device {
         tracing::warn!(
-            "trusted device: remember token names device {} but the login named {device} — no cookie issued",
+            "trusted device: remember token names device {} but the login named {device} - no cookie issued",
             claims.sub
         );
         return None;
@@ -284,11 +426,23 @@ pub fn forget(state: &AppState, cookie_header: &str) -> Option<Cookie<'static>> 
 mod tests {
     use super::*;
 
-    fn sso_body() -> Value {
+    /// Exactly what the web vault posts: OAuth2 form encoding.
+    fn sso_form() -> String {
+        [
+            "grant_type=authorization_code",
+            "code=abc",
+            "code_verifier=verifier",
+            "deviceIdentifier=0f9fb222-b7ee-4e39-8683-ccce4ec426cb",
+            "deviceType=9",
+            "client_id=web",
+        ]
+        .join("&")
+    }
+
+    fn sso_json() -> Value {
         json!({
             "grant_type": "authorization_code",
             "code": "abc",
-            "code_verifier": "verifier",
             "deviceIdentifier": "0f9fb222-b7ee-4e39-8683-ccce4ec426cb",
             "deviceType": "9",
         })
@@ -311,46 +465,76 @@ mod tests {
     }
 
     #[test]
-    fn injection_candidate_accepts_an_sso_login() {
-        let body = sso_body();
+    fn an_sso_form_body_is_a_candidate() {
+        let body = TokenRequest::parse(sso_form().as_bytes()).expect("form body");
         assert_eq!(
-            injection_candidate(&body),
+            body.injection_candidate(),
             Some("0f9fb222-b7ee-4e39-8683-ccce4ec426cb")
         );
     }
 
     #[test]
-    fn injection_candidate_ignores_other_grants() {
-        let mut body = sso_body();
-        body["grant_type"] = json!("refresh_token");
-        assert_eq!(injection_candidate(&body), None);
+    fn an_sso_json_body_is_a_candidate() {
+        let raw = serde_json::to_string(&sso_json()).unwrap();
+        let body = TokenRequest::parse(raw.as_bytes()).expect("json body");
+        assert_eq!(
+            body.injection_candidate(),
+            Some("0f9fb222-b7ee-4e39-8683-ccce4ec426cb")
+        );
     }
 
     #[test]
-    fn injection_candidate_leaves_a_client_token_alone() {
-        let mut body = sso_body();
-        body["TwoFactorToken"] = json!("client-supplied");
-        assert_eq!(injection_candidate(&body), None);
+    fn other_grants_are_left_alone() {
+        let form = sso_form().replace("grant_type=authorization_code", "grant_type=refresh_token");
+        let body = TokenRequest::parse(form.as_bytes()).unwrap();
+        assert_eq!(body.injection_candidate(), None);
+    }
+
+    #[test]
+    fn a_client_token_is_left_alone() {
+        let form = format!("{}&TwoFactorToken=client-supplied", sso_form());
+        assert_eq!(
+            TokenRequest::parse(form.as_bytes()).unwrap().injection_candidate(),
+            None
+        );
         // A blank token is what the broken flow sends: that one is ours to fill.
-        body["TwoFactorToken"] = json!("   ");
-        assert!(injection_candidate(&body).is_some());
+        let blank = format!("{}&TwoFactorToken=+", sso_form());
+        assert!(TokenRequest::parse(blank.as_bytes())
+            .unwrap()
+            .injection_candidate()
+            .is_some());
     }
 
     #[test]
-    fn injection_candidate_needs_a_device() {
-        let mut body = sso_body();
-        body.as_object_mut().unwrap().remove("deviceIdentifier");
-        assert_eq!(injection_candidate(&body), None);
+    fn a_request_without_a_device_is_not_a_candidate() {
+        let form = sso_form().replace("deviceIdentifier=0f9fb222-b7ee-4e39-8683-ccce4ec426cb&", "");
+        let body = TokenRequest::parse(form.as_bytes()).unwrap();
+        assert_eq!(body.injection_candidate(), None);
     }
 
     #[test]
-    fn filling_the_token_keeps_the_rest_of_the_request() {
-        let filled = with_two_factor_token(sso_body(), "jwt").expect("body");
-        let parsed: Value = serde_json::from_slice(&filled).unwrap();
-        assert_eq!(parsed["TwoFactorToken"], json!("jwt"));
-        assert_eq!(parsed["TwoFactorProvider"], json!(REMEMBER_PROVIDER));
-        assert_eq!(parsed["grant_type"], json!("authorization_code"));
-        assert_eq!(parsed["code"], json!("abc"));
+    fn filling_a_form_keeps_the_oauth_fields() {
+        let body = TokenRequest::parse(sso_form().as_bytes()).unwrap();
+        let filled = String::from_utf8(body.with_remember_token("jwt").unwrap()).unwrap();
+        let parsed = TokenRequest::parse(filled.as_bytes()).unwrap();
+        assert_eq!(parsed.field("TwoFactorToken"), Some("jwt"));
+        assert_eq!(parsed.field("TwoFactorProvider"), Some("5"));
+        assert_eq!(parsed.field("grant_type"), Some("authorization_code"));
+        assert_eq!(parsed.field("code_verifier"), Some("verifier"));
+        assert_eq!(
+            parsed.field("deviceIdentifier"),
+            Some("0f9fb222-b7ee-4e39-8683-ccce4ec426cb")
+        );
+    }
+
+    #[test]
+    fn filling_json_keeps_the_rest_of_the_request() {
+        let raw = serde_json::to_string(&sso_json()).unwrap();
+        let body = TokenRequest::parse(raw.as_bytes()).unwrap();
+        let filled: Value = serde_json::from_slice(&body.with_remember_token("jwt").unwrap()).unwrap();
+        assert_eq!(filled["TwoFactorToken"], json!("jwt"));
+        assert_eq!(filled["TwoFactorProvider"], json!(REMEMBER_PROVIDER));
+        assert_eq!(filled["code"], json!("abc"));
     }
 
     #[test]

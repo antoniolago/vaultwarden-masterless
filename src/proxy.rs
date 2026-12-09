@@ -150,6 +150,19 @@ pub async fn proxy_handler(
 
     // Handle set-key-connector-key by transforming to VW's POST /api/accounts/keys
     let request_path_lower = path_lower;
+
+    // Trusted devices: the token POST the web vault sends carries *no* cookies, so
+    // the device credential cannot ride on it. It is presented on the authorize
+    // navigation (a top-level GET) keyed by `state`, and follows the `code` from
+    // there - see src/trusted_device.rs.
+    let td_cookie_header = req
+        .headers()
+        .get("cookie")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if request_path_lower == "/identity/connect/authorize" {
+        crate::trusted_device::mark_authorize(&state, req.uri().query(), td_cookie_header).await;
+    }
     if request_path_lower == "/api/accounts/set-key-connector-key" && req.method() == actix_web::http::Method::POST {
         return handle_set_key_connector_key(&req, &body, client, vw_url, &state).await;
     }
@@ -328,6 +341,28 @@ pub async fn proxy_handler(
         .trim_end_matches('/')
         .strip_suffix("/user-keys")
         .unwrap_or(user_keys_url);
+
+    // Trusted devices: the code the app will post is the one Vaultwarden mints in
+    // this redirect (the IDP's own code never reaches the app), so the device
+    // binding that started at /authorize follows it here.
+    if request_path == "/identity/connect/oidc-signin" && status.is_redirection() {
+        if let Some(code) = resp_headers
+            .get("location")
+            .and_then(|location| location.to_str().ok())
+            .and_then(|location| {
+                // The app receives it in the fragment (`/#/sso-callback?code=...`),
+                // so splitting on `?` is not enough.
+                location
+                    .split("code=")
+                    .nth(1)
+                    .and_then(|rest| rest.split('&').next())
+                    .map(str::to_string)
+            })
+        {
+            let state_param = crate::trusted_device::query_param(req.uri().query(), "state");
+            crate::trusted_device::bind_code(&state, state_param.as_deref(), &code).await;
+        }
+    }
 
     // Capture VW_SSO_BINDING cookie from authorize redirects.
     // Istio Gateway strips Cookie on HTTPS→HTTP, so we store the cookie

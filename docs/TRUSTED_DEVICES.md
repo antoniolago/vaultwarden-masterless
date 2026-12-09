@@ -46,7 +46,7 @@ clears `twofactor_remember` whenever the second-factor set changes, so revocatio
 | | |
 |---|---|
 | `TRUSTED_DEVICE_DAYS` | Days the proxy honours a trusted device (default `30`, `0` disables the feature) |
-| `PROVISIONING_CONFIG` | Required: it carries the Vaultwarden database URL used to read the remember token. Without it the proxy logs a warning and the feature stays off. |
+| `TRUSTED_DEVICE_DATABASE_URL` | Vaultwarden's own database, where `devices.twofactor_remember` lives. Optional: it defaults to `PROVISIONING_CONFIG.databaseUrl`, so a deployment that already provisions does not configure it twice. Without either URL the proxy logs a warning and the feature stays off. |
 | `DOMAIN` | Required: the remember token's issuer is `<DOMAIN>\|2faremember` |
 | Vaultwarden | `TWO_FACTOR_REMEMBER_DAYS` should be at least `TRUSTED_DEVICE_DAYS`; the proxy never exceeds the token's own expiry |
 

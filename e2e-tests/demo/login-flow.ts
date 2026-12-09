@@ -25,7 +25,7 @@ export async function loginThroughIdp(
     page: Page,
     user: DemoUser,
     pause: Pause = async () => {},
-    opts: { expectVault?: boolean } = {},
+    opts: { expectVault?: boolean; stopAt2fa?: boolean } = {},
 ): Promise<void> {
     await page.goto('/', { waitUntil: 'domcontentloaded' });
     await page.waitForLoadState('networkidle');
@@ -74,6 +74,16 @@ export async function loginThroughIdp(
     await expect(page).toHaveTitle(/Vaultwarden Web/, { timeout: 60_000 });
     await page.waitForLoadState('networkidle');
     await pause(600);
+
+    if (opts.stopAt2fa) {
+        // The account has a second factor: the app routes to the two-step screen
+        // instead of the vault, and the caller films it from here. Key-connector
+        // confirmation is included because a first login can still land there.
+        await page.waitForURL(/#\/(2fa|two-factor|vault|confirm-key-connector)/, { timeout: 45_000 })
+            .catch(() => {});
+        await pause(300);
+        return;
+    }
 
     // The SPA can still be mid-flight when the title lands: it often stops at the
     // SSO callback first and only then routes to the Key Connector confirmation.

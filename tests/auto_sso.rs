@@ -78,6 +78,7 @@ fn state(upstream: &str, auto_sso: bool, identifier: &str) -> web::Data<AppState
         auto_sso_identifier: identifier.into(),
         provisioning: None,
         trusted_device_days: 30,
+        trusted_device_database_url: None,
     };
 
     web::Data::new(AppState {
@@ -89,6 +90,8 @@ fn state(upstream: &str, auto_sso: bool, identifier: &str) -> web::Data<AppState
         sso_cookies: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         vw_version: tokio::sync::Mutex::new(None),
         provisioning: None,
+        trusted_device_db: None,
+        trusted_codes: tokio::sync::Mutex::new(std::collections::HashMap::new()),
     })
 }
 

@@ -99,7 +99,8 @@ fn build_app_state_for_vw(
         auto_sso_enabled: false,
         auto_sso_identifier: "vaultwarden".to_string(),
         provisioning: None,
-        trusted_device_days: 30,    };
+        trusted_device_days: 30,
+        trusted_device_database_url: None,    };
 
     web::Data::new(AppState {
         db: Arc::new(db),
@@ -110,6 +111,8 @@ fn build_app_state_for_vw(
         sso_cookies: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         vw_version: tokio::sync::Mutex::new(None),
         provisioning: None,
+        trusted_device_db: None,
+        trusted_codes: tokio::sync::Mutex::new(std::collections::HashMap::new()),
     })
 }
 
