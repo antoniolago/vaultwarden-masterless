@@ -46,13 +46,22 @@ pub struct Config {
     pub auto_sso_enabled: bool,
     /// Value sent as `identifier` — free-form; it becomes part of the SSO state.
     pub auto_sso_identifier: String,
+    /// Tell the web vault which account it is logging in, so it can find the
+    /// "remember this device" token it already has. Without it an SSO login never
+    /// sends the token and asks for the second factor every time (upstream issue
+    /// dani-garcia/vaultwarden#7416). See `src/remember_hint.rs`.
+    pub sso_email_hint: bool,
+    /// Vaultwarden's own database, for the remember hint's account lookup. Falls
+    /// back to `PROVISIONING_CONFIG.databaseUrl`: same database, and a deployment
+    /// that already provisions should not have to configure it twice.
+    pub vw_database_url: Option<String>,
     /// Group-driven organisation/collection provisioning (JSON config).
     pub provisioning: Option<crate::provisioning::ProvisioningConfig>,
 }
 
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
-        Ok(Config {
+        let mut config = Config {
             host: env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string()),
             port: env::var("PORT")
                 .unwrap_or_else(|_| "8484".to_string())
@@ -101,6 +110,20 @@ impl Config {
                 .unwrap_or(false),
             auto_sso_identifier: env::var("AUTO_SSO_IDENTIFIER")
                 .unwrap_or_else(|_| "vaultwarden".to_string()),
+            vw_database_url: match env::var("VW_DATABASE_URL") {
+                Ok(raw) if !raw.trim().is_empty() => Some(raw.trim().to_string()),
+                _ => None,
+            },
+            sso_email_hint: match env::var("SSO_EMAIL_HINT") {
+                Ok(raw) => matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                ),
+                // Off by default: the endpoint works, but the web vault does not
+                // consume the answer on the SSO-code path yet, so enabling it buys
+                // nothing today. See TESTS-RESULTS.md.
+                Err(_) => false,
+            },
             provisioning: match env::var("PROVISIONING_CONFIG") {
                 Ok(raw) if !raw.trim().is_empty() => Some(
                     serde_json::from_str(&raw)
@@ -108,6 +131,19 @@ impl Config {
                 ),
                 _ => None,
             },
-        })
+        };
+
+        // One database, one place to configure it: a deployment that already
+        // gave PROVISIONING_CONFIG a URL should not have to repeat it for the
+        // remember hint.
+        if config.vw_database_url.is_none() {
+            config.vw_database_url = config
+                .provisioning
+                .as_ref()
+                .map(|p| crate::provisioning::resolve_secret(&p.database_url))
+                .filter(|url| !url.trim().is_empty());
+        }
+
+        Ok(config)
     }
 }
