@@ -184,8 +184,12 @@ pub fn bootstrap_snippet(identifier: &str, auto_redirect: bool, hint_path: Optio
       url += "&email=" + encodeURIComponent(email);
       // The app re-reads this at the IdP callback — the route parameter is gone by
       // then — and uses it to find the remember token it stored for that account.
-      // The state layer stores this value verbatim (`deserializer: e => e`).
-      try {{ window.localStorage.setItem("{sso_email_key}", email); }} catch (e) {{}}
+      // State values are serialized with JSON.stringify before they reach
+      // localStorage (`HtmlStorageService.save`), so the value has to carry its
+      // quotes: the reader runs JSON.parse first and only then the key's own
+      // deserializer (`ssoEmail` is identity, so a raw address makes JSON.parse
+      // throw and the lookup silently yields no email).
+      try {{ window.localStorage.setItem("{sso_email_key}", JSON.stringify(email)); }} catch (e) {{}}
     }}
     window.location.hash = url;
   }}
@@ -456,6 +460,10 @@ mod tests {
         assert!(s.contains("split(\"-\")"), "fallback matches the value shape");
         assert!(s.contains("JSON.parse"), "the state layer may wrap the value in JSON");
         assert!(s.contains("global_ssoLogin_ssoEmail"), "the account email survives the redirect");
+        assert!(
+            s.contains("localStorage.setItem(\"global_ssoLogin_ssoEmail\", JSON.stringify(email))"),
+            "the state layer deserializes with JSON.parse first, so the email must be JSON-encoded"
+        );
         // Feature off: the attribute is empty and the script never asks.
         let off = bootstrap_snippet("lag0", true, None);
         assert!(off.contains("data-hint=\"\""), "no path, no attribute value");
