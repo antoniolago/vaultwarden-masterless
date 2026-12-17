@@ -3,11 +3,11 @@ import type { Page } from '@playwright/test';
 /**
  * Shared by the filmed scenarios (`01`/`02`/`03`), not a test file itself.
  *
- * Everything here exists so the video shows *what* is happening: a dot that
- * follows the automation's pointer, a caption pinned to the top, and the pacing
- * helpers. Both overlays hang off `<body>` and survive a reload (the caption
- * text lives in `sessionStorage`), because the interesting beats are the ones
- * after an F5.
+ * Everything here exists so the video shows *what* is happening while keeping
+ * the screen free of caption text: a dot that follows the automation's pointer
+ * and a keycap that appears only when a key is actually pressed (e.g. `F5`).
+ * Both overlays hang off `<body>` and survive a reload (the keycap is persisted
+ * in `sessionStorage`), because the interesting beat is the one after an F5.
  */
 
 /** A dot that follows the automation's pointer, so the video shows the clicks. */
@@ -50,77 +50,114 @@ export const CURSOR_OVERLAY = () => {
     }
 };
 
-export const beat = (page: Page, ms = 700) => page.waitForTimeout(ms);
-
 /**
- * The first visit to a vault greets the account with a product tour, and so does
- * a visit after the session was dropped — the dismissal flag is part of what the
- * re-authentication beat throws away. Skip it wherever it shows up.
- */
-export const skipTour = async (page: Page) => {
-    const tourSkip = page.getByRole('button', { name: /^Skip( tour)?$/i }).first();
-    const appeared = await tourSkip.waitFor({ state: 'visible', timeout: 8_000 })
-        .then(() => true).catch(() => false);
-    if (!appeared) return;
-    await beat(page, 500);
-    await tourSkip.click({ timeout: 10_000 }).catch(() => {});
-    await beat(page, 700);
-};
-
-/**
- * A caption pinned to the top of the page, so the film says what it is showing.
+ * The keycap: only visible when a key is pressed, with the key name on it.
  *
- * It reads its text from `sessionStorage`, which survives a reload: the F5 beat
- * re-creates the document, and the caption has to come back with it.
+ * It survives a reload via `sessionStorage` so an F5 keeps its badge on the
+ * document that replaces the old one. Printable characters typed into a
+ * password field are shown as a bullet, never the character.
  */
-export const BANNER_OVERLAY = () => {
-    const paint = () => {
-        let el = document.getElementById('pw-demo-banner');
-        if (!el) {
-            el = document.createElement('div');
-            el.id = 'pw-demo-banner';
-            el.style.cssText = [
-                'position:fixed', 'z-index:2147483646', 'left:50%', 'top:18px',
-                'transform:translateX(-50%)', 'padding:9px 16px', 'border-radius:999px',
-                'font:600 13px/1.25 ui-monospace,SFMono-Regular,Menlo,monospace',
-                'color:#fff', 'background:rgba(17,19,24,.93)',
-                'border:1px solid rgba(255,82,46,.9)', 'box-shadow:0 6px 22px rgba(0,0,0,.45)',
-                'pointer-events:none', 'white-space:nowrap', 'letter-spacing:.2px',
-            ].join(';');
-            document.body.appendChild(el);
-        }
-        const text = sessionStorage.getItem('pw-demo-banner') || '';
-        el.textContent = text;
-        el.style.display = text ? 'block' : 'none';
+export const KEY_OVERLAY = () => {
+    const STORAGE_KEY = 'pw-demo-last-key';
+    const attach = () => {
+        if (document.getElementById('pw-demo-key')) return;
+
+        const style = document.createElement('style');
+        style.textContent = `
+            #pw-demo-key {
+                position: fixed; z-index: 2147483646; left: 50%; bottom: 34px;
+                transform: translate(-50%, 10px); padding: 10px 18px; min-width: 44px;
+                border-radius: 10px; background: rgba(17, 19, 24, .93);
+                border: 1px solid rgba(255, 82, 46, .9);
+                box-shadow: 0 6px 22px rgba(0, 0, 0, .45), inset 0 -2px 0 rgba(255, 255, 255, .12);
+                color: #fff; font: 700 18px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+                text-align: center; letter-spacing: .5px; pointer-events: none;
+                opacity: 0; transition: opacity .08s ease-out, transform .08s ease-out;
+            }
+            #pw-demo-key.show { opacity: 1; transform: translate(-50%, 0); }
+        `;
+        const el = document.createElement('div');
+        el.id = 'pw-demo-key';
+        document.body.appendChild(style);
+        document.body.appendChild(el);
+
+        let timer: number | undefined;
+        const show = (label: string, ms = 750) => {
+            el.textContent = label;
+            el.classList.add('show');
+            if (timer !== undefined) window.clearTimeout(timer);
+            timer = window.setTimeout(() => el.classList.remove('show'), ms);
+        };
+
+        try {
+            const raw = window.sessionStorage.getItem(STORAGE_KEY);
+            if (raw) {
+                const saved = JSON.parse(raw) as { label?: string; at?: number };
+                if (saved && typeof saved.label === 'string' && Date.now() - (saved.at ?? 0) < 1500) {
+                    show(saved.label, 1200);
+                }
+                window.sessionStorage.removeItem(STORAGE_KEY);
+            }
+        } catch { /* storage can be unavailable */ }
+
+        document.addEventListener('keydown', (e) => {
+            if (e.repeat) return;
+            const key = e.key;
+            if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'OS'].includes(key)) return;
+            let label = key;
+            if (key === ' ') label = 'Space';
+            else if (key.length === 1) label = key.toUpperCase();
+
+            const target = e.target as HTMLElement | null;
+            if (
+                target && target.tagName === 'INPUT' &&
+                (target as HTMLInputElement).type === 'password' && key.length === 1
+            ) {
+                label = '•';
+            }
+            try {
+                window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ label, at: Date.now() }));
+            } catch { /* storage can be unavailable */ }
+            show(label);
+        }, true);
     };
 
     if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', paint, { once: true });
+        document.addEventListener('DOMContentLoaded', attach, { once: true });
     } else {
-        paint();
+        attach();
     }
 };
 
-export const banner = async (page: Page, text: string) => {
-    // The IdP is another origin and `about:blank` has no storage at all; a caption
-    // is cosmetic, so a page that cannot hold it is simply skipped.
-    const stored = await page
-        .evaluate((t) => {
-            try {
-                sessionStorage.setItem('pw-demo-banner', t);
-                return true;
-            } catch {
-                return false;
-            }
-        }, text)
-        .catch(() => false);
-    if (!stored) return;
-    await page.evaluate(() => {
-        const el = document.getElementById('pw-demo-banner');
-        const t = sessionStorage.getItem('pw-demo-banner') || '';
-        if (!el) return;
-        el.textContent = t;
-        el.style.display = t ? 'block' : 'none';
-    });
-};
+export const beat = (page: Page, ms = 700) => page.waitForTimeout(ms);
 
+/**
+ * Dismiss the product tour and the one-time onboarding screens.
+ *
+ * A reload after dropping the session can bring the welcome modal back, and it
+ * may sit behind the open item dialog — both are dismissed by invoking the
+ * button's click directly so the recording never stalls on an overlay.
+ */
+export const skipTour = async (page: Page) => {
+    for (let round = 0; round < 3; round++) {
+        const tour = page.getByRole('dialog').filter({ hasText: /Welcome to Bitwarden/i });
+        const skip = tour.getByRole('button', { name: /^Skip( tour)?$/i }).first();
+        if (await skip.isVisible().catch(() => false)) {
+            await skip.evaluate((el: HTMLElement) => el.click()).catch(() => {});
+            await beat(page, 500);
+        }
+        const later = page.getByRole('button', { name: /Add it later/i });
+        if (await later.isVisible().catch(() => false)) {
+            await later.click({ timeout: 3000 }).catch(() => {});
+            await page.getByRole('link', { name: /Skip to web app/i })
+                .click({ timeout: 3000 }).catch(() => {});
+            await beat(page, 800);
+        }
+        if (page.url().includes('setup-extension')) {
+            await page.goto('/#/vault').catch(() => {});
+            await beat(page, 800);
+            continue;
+        }
+        if (!(await skip.isVisible().catch(() => false))) break;
+    }
+};

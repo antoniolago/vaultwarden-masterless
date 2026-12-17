@@ -54,38 +54,43 @@ is challenged exactly as before.
 
 Stack: Vaultwarden `1.37.5` (bundled web vault `2026.10.1`) + Keycloak `26.3.4`
 + masterless built from this branch, `SSO_ONLY=true`, `AUTO_SSO_ENABLED=true`,
-`SSO_EMAIL_HINT=true`, `VW_DATABASE_URL` pointing at Vaultwarden's DB. Account
-`test@yopmail.com` with TOTP enrolled (secret
-`JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP`). Scenario
-`e2e-tests/demo/03-remember-device.spec.ts` (now a normal, non-`fixme` test):
+`SSO_EMAIL_HINT=true`, `VW_DATABASE_URL` pointing at Vaultwarden's DB, Mailpit as
+SMTP sink. Scenario `e2e-tests/demo/03-remember-device.spec.ts`, driven by
+`record-login-gif.sh --mfa`, passes end to end (50.2 s):
 
 ```
-[demo] token POST: …twoFactorToken=381222&twoFactorProvider=0&twoFactorRemember=1&grant_type=authorization_code…
-[demo] remember-token storage: global_tokenDiskLocal_emailTwoFactorTokenRecord: test@yopmail.com (len 614)
-[demo] hint request: https://127.0.0.1:18443/vwml/remember-hint?device=6cf1cf2e-…
-[demo] hint response: 200 {"email":"test@yopmail.com"}
-[demo] token POST: …deviceIdentifier=6cf1cf2e-…&twoFactorToken=eyJ0eX…(JWT)…&grant_type=authorization_code…
-[demo] url after reload: https://127.0.0.1:18443/#/vault
+[demo] authenticator MFA enabled through the settings UI
+[demo] hint request: …/vwml/remember-hint?device=9da27e20-…      (no token yet)
+[demo] hint response: 404
+[demo] after F5 with MFA enabled: two-step screen
+[demo] token POST: …twoFactorToken=034116&twoFactorProvider=0&twoFactorRemember=1&grant_type=authorization_code…
+[demo] dropped 3 localStorage keys (remember token kept)
 [demo] reload with the remembered device: vault
-[demo] token POST: …grant_type=authorization_code…   (control: local token deleted)
-[demo] reload without the token: challenged
- ✓  1 demo/03-remember-device.spec.ts › remembered device (30.8s)
+[demo] hint request: …/vwml/remember-hint?device=9da27e20-…
+[demo] hint response: 200 {"email":"test@yopmail.com"}
+[demo] token POST: …twoFactorToken=eyJ0eX…(JWT)…&grant_type=authorization_code…
+[demo] remember-hint: 404 | 200 {"email":"test@yopmail.com"}
+ ✓  1 demo/03-remember-device.spec.ts › mfa login and remembered device (49.7s)
 ```
 
 What each beat proves:
 
-1. The `remember` checkbox writes the remember token (`devices.twofactor_remember`
-   in Vaultwarden; the client's 614-byte copy in `localStorage`).
-2. After dropping the app session (F5-equivalent), the browser is sent through
-   the IdP again; the hint answers the account email, the client looks up its own
+1. **Enabling MFA works via the UI.** For a Key Connector (passwordless) account
+   Vaultwarden requires user verification by email code; the settings dialog
+   sends it, Mailpit captures it, and the authenticator secret is read from the
+   dialog and confirmed with a TOTP code.
+2. After dropping the app session and pressing F5, the SSO login stops at the
+   two-step screen; with the TOTP code + “remember this device” ticked, the token
+   request carries `twoFactorToken=<TOTP>&twoFactorProvider=0&twoFactorRemember=1`
+   and Vaultwarden stores `devices.twofactor_remember` (the client keeps its
+   copy in `localStorage`).
+3. After a second F5 with the app session dropped (device identity and remember
+   token kept), the hint answers the account email, the client looks up its own
    token, sends `twoFactorToken=<JWT>` with the `authorization_code` exchange,
-   and Vaultwarden issues tokens without a second-factor challenge.
-3. With the browser's own token deleted (same hint answered, same device), the
-   login is challenged again — the hint alone cannot skip a factor.
-
-The Vaultwarden log shows the difference: `2FA token not provided` on the very
-first (pre-enrolment) login and on the control, and no such error on the
-remembered login.
+   and Vaultwarden issues tokens without a second-factor challenge. The
+   credential created before the F5 is opened and its password revealed.
+4. Without a remember token the hint answers `404` (step 1) and the login is
+   challenged — the hint never carries a token and cannot skip a factor.
 
 ## Not covered here
 
@@ -93,7 +98,12 @@ remembered login.
   vault only; this fix targets the web vault SSO entry, which is the shared login
   surface for `SSO_ONLY=true`. The hint endpoint only answers for devices with a
   live Vaultwarden remember token.
-- The GIF: `e2e-tests/record-login-gif.sh --mfa` drives this same scenario
-  (seeds the account, enrols TOTP in the throwaway stack, films
-  `03-remember-device.spec.ts`) and wrote `docs/assets/trusted-device-login.gif`
-  (3.8 MB, 900 px, 12 fps) on the run recorded here.
+- The GIFs: `e2e-tests/record-login-gif.sh` films `docs/assets/login.gif`
+  (SSO → create a credential → F5 → read it), and `--mfa` films
+  `docs/assets/mfa-login.gif`, where `03-remember-device.spec.ts` enables
+  Authenticator-app MFA through the real settings UI (the email verification
+  code comes from Mailpit — Vaultwarden requires email user-verification for a
+  Key Connector account), logs in with TOTP + “remember this device”, creates a
+  credential, presses F5 again (no second-factor prompt; the remember hint
+  answers 200) and reveals the password. Overlays are only the cursor and the
+  keycap shown when a key is pressed (e.g. `F5`); no caption text.

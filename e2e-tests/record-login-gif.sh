@@ -19,8 +19,9 @@
 #
 # Usage
 #   ./record-login-gif.sh                 # release build, writes ../docs/assets/login.gif
-#   ./record-login-gif.sh --mfa           # film the 2FA "remember this device" scenario
-#                                         # (writes ../docs/assets/trusted-device-login.gif)
+#   ./record-login-gif.sh --mfa           # enable MFA through the UI, log in with
+#                                         # TOTP + remember, F5, read the credential
+#                                         # (writes ../docs/assets/mfa-login.gif)
 #   ./record-login-gif.sh --debug         # debug build (much faster to compile)
 #   ./record-login-gif.sh --keep          # leave the stack running afterwards
 #   ./record-login-gif.sh --out /tmp/a.gif --width 1000 --fps 15
@@ -59,7 +60,7 @@ done
 
 if [[ -z "$OUT" ]]; then
     if [[ $MFA -eq 1 ]]; then
-        OUT="$ROOT/docs/assets/trusted-device-login.gif"
+        OUT="$ROOT/docs/assets/mfa-login.gif"
     else
         OUT="$ROOT/docs/assets/login.gif"
     fi
@@ -98,9 +99,10 @@ echo "  ports : $KC_PORT (keycloak) $VW_PORT (vaultwarden) $ML_PORT (masterless)
 # ------------------------------------------------------------------- containers
 KC_CT="vwml-demo-kc"
 VW_CT="vwml-demo-vw"
+MP_CT="vwml-demo-mailpit"
 
 cleanup_containers() {
-    "$ENGINE" rm -f "$KC_CT" "$VW_CT" >/dev/null 2>&1 || true
+    "$ENGINE" rm -f "$KC_CT" "$VW_CT" "$MP_CT" >/dev/null 2>&1 || true
 }
 
 cleanup() {
@@ -183,6 +185,20 @@ say "Configuring realm '$KC_REALM', client '$KC_CLIENT', user '$VW_USER'"
     -e DOMAIN="https://127.0.0.1:$ML_PORT" -e ROCKET_PORT="$VW_PORT" \
     quay.io/keycloak/keycloak:26.3.4 /tmp/setup.sh >/dev/null
 
+# ------------------------------------------------------------------- mailpit
+# SMTP sink for the demo stack. Capturing mail lets the MFA scenario read
+# Vaultwarden's email verification code (the first step to enable 2FA for a
+# Key Connector account) and keeps the login flow free of any real email.
+say "Starting Mailpit HTTP :8025 / SMTP :1025"
+"$ENGINE" run -d --name "$MP_CT" --network=host \
+    docker.io/axllent/mailpit:latest >/dev/null
+for _ in $(seq 1 30); do
+    curl -fs "http://127.0.0.1:8025/api/v1/info" >/dev/null 2>&1 && break
+    sleep 1
+done
+curl -fs "http://127.0.0.1:8025/api/v1/info" >/dev/null || {
+    "$ENGINE" logs --tail 40 "$MP_CT" >&2; echo "Mailpit did not start" >&2; exit 1; }
+
 # ------------------------------------------------------------------- vaultwarden
 say "Starting Vaultwarden on :$VW_PORT"
 "$ENGINE" run -d --name "$VW_CT" --network=host \
@@ -194,6 +210,8 @@ say "Starting Vaultwarden on :$VW_PORT"
     -e SSO_ENABLED=true -e SSO_ONLY="${SSO_ONLY:-true}" \
     -e SSO_CLIENT_ID="$KC_CLIENT" -e SSO_CLIENT_SECRET=warden \
     -e SSO_AUTHORITY="http://127.0.0.1:$KC_PORT/realms/$KC_REALM" \
+    -e SMTP_HOST=127.0.0.1 -e SMTP_PORT=1025 -e SMTP_SECURITY=off \
+    -e "SMTP_FROM=cofre@notify.test" -e SMTP_FROM_NAME=Cofre \
     -v "$WORK/vwdata:/data" \
     docker.io/vaultwarden/server:1.37.5 >/dev/null
 
@@ -256,36 +274,16 @@ if ! "$PW_FFMPEG" -version >/dev/null 2>&1; then
 fi
 
 if [[ $MFA -eq 1 ]]; then
-    # The 2FA scenario needs an account that already has TOTP enrolled. Seed the
-    # account first (not filmed), then write the authenticator row into
-    # Vaultwarden's SQLite exactly as Vaultwarden does (atype 0, base32 secret).
-    say "Seeding the account for the 2FA scenario"
+    # The MFA scenario enables 2FA itself through the settings UI; it only needs
+    # the account to exist first (not filmed).
+    say "Seeding the account for the MFA scenario"
     DOMAIN="https://127.0.0.1:$ML_PORT" \
     TEST_USER="$VW_USER" TEST_USER_PASSWORD="$VW_PASS" TEST_USER_MAIL="$VW_MAIL" \
     bunx playwright test --config playwright.demo.config.ts 01-seed.spec.ts --reporter=list >/dev/null
-    python3 - "$WORK/vwdata/db.sqlite3" "$VW_MAIL" <<'PY'
-import sqlite3, sys, uuid
-db, email = sys.argv[1], sys.argv[2]
-secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
-conn = sqlite3.connect(db)
-row = conn.execute("SELECT uuid FROM users WHERE lower(email)=lower(?)", (email,)).fetchone()
-if not row:
-    raise SystemExit(f"seed account {email} not found in {db}")
-user = row[0]
-exists = conn.execute("SELECT 1 FROM twofactor WHERE user_uuid=? AND atype=0", (user,)).fetchone()
-if not exists:
-    conn.execute(
-        "INSERT INTO twofactor (uuid, user_uuid, atype, enabled, data, last_used) VALUES (?,?,0,1,?,0)",
-        (str(uuid.uuid4()), user, secret),
-    )
-    conn.commit()
-conn.close()
-PY
     rm -rf "$WORK/video"
     set +e
     DOMAIN="https://127.0.0.1:$ML_PORT" \
     TEST_USER="$VW_USER" TEST_USER_PASSWORD="$VW_PASS" TEST_USER_MAIL="$VW_MAIL" \
-    TOTP_SECRET=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP \
     bunx playwright test --config playwright.demo.config.ts 03-remember-device.spec.ts --output "$WORK/video"
     PW_EXIT=$?
     set -e
@@ -294,7 +292,7 @@ else
     set +e
     DOMAIN="https://127.0.0.1:$ML_PORT" \
     TEST_USER="$VW_USER" TEST_USER_PASSWORD="$VW_PASS" TEST_USER_MAIL="$VW_MAIL" \
-    bunx playwright test --config playwright.demo.config.ts --output "$WORK/video"
+    bunx playwright test --config playwright.demo.config.ts 01-seed.spec.ts 02-login.spec.ts --output "$WORK/video"
     PW_EXIT=$?
     set -e
 fi

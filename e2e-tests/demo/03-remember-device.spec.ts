@@ -2,26 +2,40 @@ import { test, expect, type Page } from '@playwright/test';
 
 import * as utils from '../global-utils';
 import { loginThroughIdp } from './login-flow';
-import { CURSOR_OVERLAY, BANNER_OVERLAY, beat, banner, skipTour } from './overlays';
+import { CURSOR_OVERLAY, KEY_OVERLAY, beat, skipTour } from './overlays';
+import {
+    createLoginItem,
+    dropAppSession,
+    ensureItemViewOpen,
+    pressF5,
+    revealPassword,
+    typeInto,
+} from './vault-ui';
 
 const users = utils.loadEnv();
 
 /**
- * docs/assets/trusted-device-login.gif — "remember this device for 30 days".
+ * docs/assets/mfa-login.gif — the same filmed flow with MFA turned on.
  *
- * Driven by `../record-login-gif.sh --mfa`, which starts the stack, creates the
- * account, enables TOTP for it (secret in `TOTP_SECRET`) and then films this file.
+ * Driven by `../record-login-gif.sh --mfa`, which starts Keycloak + Vaultwarden
+ * + masterless + Mailpit (SMTP), seeds the account (01-seed) and films this
+ * file.
  *
- * Three beats, and the third is the one that makes the film evidence:
+ * 1. Enable Authenticator-app 2FA through the real settings UI. For a Key
+ *    Connector (passwordless) account Vaultwarden asks for an email OTP first;
+ *    the code comes from Mailpit, the TOTP secret is read from the dialog and
+ *    the code is entered to turn the factor on.
+ * 2. Drop the app session and press F5: the SSO login now stops at the
+ *    two-step screen. Enter the TOTP code and tick "remember this device".
+ * 3. Create a Login item.
+ * 4. Drop the app session again and press F5: no second-factor prompt this
+ *    time — the proxy tells the page which account the device belongs to and
+ *    the browser presents its own remember token — then open the item and
+ *    reveal the password.
  *
- * 1. the SSO login stops at the two-step screen and the code is entered with
- *    "remember this device" ticked;
- * 2. the app session is dropped exactly as an F5 drops it, the browser is sent
- *    back through the IdP — and lands in the vault with **no** second factor,
- *    because the proxy filled in the token the web vault cannot send on an SSO
- *    login (see `src/trusted_device.rs`);
- * 3. the same reload with the proxy's trusted-device cookie deleted asks for the
- *    second factor again, which is what makes beat 2 mean something.
+ * The TOTP used to enrol is generated for the previous 30 s step, so the code
+ * for the next login is a newer step and Vaultwarden does not reject it as
+ * already used.
  */
 
 function base32Decode(secret: string): Buffer {
@@ -59,67 +73,72 @@ function totp(secret: string, at: number = Date.now()): string {
     return String(code % 1_000_000).padStart(6, '0');
 }
 
-/**
- * What an F5 costs a returning browser: the app's own session. Cookies stay —
- * the IdP session and the proxy's trusted-device cookie are exactly what this
- * film is about.
- */
-async function dropAppSession(page: Page): Promise<number> {
-    const dropped = await page.evaluate(() => {
-        // The browser stays the same: only the session goes. The device identity
-        // (`appId`/`anonymousAppId`) has to survive, otherwise the client arrives
-        // as a *new* device and the trusted-device cookie legitimately does not
-        // apply to it — which is a different experiment.
-        // The browser stays the same: the session goes, the device identity and
-        // the remember token it was given stay — that token *is* the feature.
-        const keep = /setupExtensionDismissed|vaultOnboarding|vaultTimeout|stateVersion|featureFlag|serverConfig|appId|anonymousAppId|deviceId|emailTwoFactorTokenRecord/i;
-        console.log('[demo] localStorage keys:', Object.keys(localStorage).join(', '));
-        console.log('[demo] device-ish keys:', Object.keys(localStorage)
-            .filter((k) => /appid|twofactor|deviceid/i.test(k))
-            .map((k) => `${k}=${(localStorage.getItem(k) ?? '').slice(0, 60)}`)
-            .join(' | ') || '(none)');
-        const removed = Object.keys(localStorage).filter((k) => !keep.test(k));
-        removed.forEach((k) => localStorage.removeItem(k));
-        sessionStorage.clear();
-        return removed.length;
-    });
-    await page.context().clearCookies({ name: 'VW_ML_SSO_ATTEMPT' }).catch(() => {});
-    return dropped;
+const MAILPIT = process.env.MAILPIT_URL || 'http://127.0.0.1:8025';
+
+async function clearMailpit(): Promise<void> {
+    await fetch(`${MAILPIT}/api/v1/messages`, { method: 'DELETE' }).catch(() => {});
 }
 
-/**
- * A browser that never used the vault is offered the extension before anything
- * else; "Add it later" opens a dialog whose skip control is a link to `#/vault`.
- * The dismissal is persisted per user and asynchronously, so the route guard can
- * bounce `#/vault` straight back until that write lands — hence the retry.
- */
-async function passOnboarding(page: Page): Promise<void> {
-    if (!page.url().includes('setup-extension')) return;
-    await page.getByRole('button', { name: /Add it later/i }).click({ timeout: 15_000 }).catch(() => {});
-    await page.getByRole('link', { name: /Skip to web app/i }).click({ timeout: 15_000 }).catch(() => {});
-    const deadline = Date.now() + 20_000;
-    while (Date.now() < deadline && page.url().includes('setup-extension')) {
-        await page.goto('/#/vault').catch(() => {});
-        await page.waitForTimeout(900);
+async function verificationCodeFromMailpit(): Promise<string> {
+    for (let i = 0; i < 30; i++) {
+        const list = await (await fetch(`${MAILPIT}/api/v1/messages`)).json() as any;
+        for (const m of (list.messages ?? []) as any[]) {
+            if (!/Verification Code/i.test(m.Subject ?? '')) continue;
+            const md = await (await fetch(`${MAILPIT}/api/v1/message/${m.ID}`)).json() as any;
+            const text = `${md.Text ?? ''}\n${md.HTML ?? ''}`;
+            const mm = /verification code is:\s*(\d{6})/i.exec(text) || /\b(\d{6})\b/.exec(text);
+            if (mm) return mm[1];
+        }
+        await new Promise((r) => setTimeout(r, 500));
     }
+    throw new Error('verification code email never arrived in Mailpit');
+}
+
+/** Turn on Authenticator-app 2FA from the Security settings and return its key. */
+async function enableAuthenticatorMfa(page: Page): Promise<string> {
+    await clearMailpit();
+    await page.goto('/#/settings/security/two-factor');
+    await beat(page, 1_000);
+
+    // Second "Manage" belongs to Authenticator app (Email is first, Duo last).
+    // Clicking it makes Vaultwarden send the email OTP for user verification.
+    await page.getByRole('button', { name: /^Manage$/ }).nth(1).click();
+    await page.locator('#verificationCode').waitFor({ state: 'visible', timeout: 25_000 });
+    await beat(page, 500);
+
+    const code = await verificationCodeFromMailpit();
+    await typeInto(page, '#verificationCode', code, 70);
+    await beat(page, 500);
+    await page.getByRole('button', { name: /^Continue$/ }).click();
+
+    const keyEl = page.locator('app-two-factor-setup-authenticator code').first();
+    await keyEl.waitFor({ state: 'visible', timeout: 15_000 });
+    const key = (await keyEl.innerText()).trim().replace(/\s+/g, '');
+    expect(key).toMatch(/^[A-Z2-7]{32}$/);
+    await beat(page, 1_200);
+
+    // A previous-step code is accepted and leaves the current step free for the
+    // login that follows a few seconds later.
+    await typeInto(page, 'app-two-factor-setup-authenticator input[formcontrolname="token"]',
+        totp(key, Date.now() - 30_000), 80);
+    await beat(page, 700);
+    await page.getByRole('dialog').getByRole('button', { name: /^(Turn on|Enable)$/i }).click();
+    await page.locator('app-two-factor-setup-authenticator')
+        .waitFor({ state: 'detached', timeout: 15_000 }).catch(() => {});
+    await beat(page, 1_000);
+    console.log('[demo] authenticator MFA enabled through the settings UI');
+    return key;
 }
 
 test.use({ video: 'on' });
 
-// "Remember this device for 30 days" has to survive an SSO reload: the checkbox
-// makes Vaultwarden store a remember token, and the proxy tells the page which
-// account it is logging in so the client can find the copy it stores itself
-// (docs/SSO_REMEMBER_DEVICE.md). Asserted here end to end: the second login goes
-// straight to the vault, and the proxy's hint is what made it possible.
-test('remembered device', async ({ page, context }) => {
-    const secret = process.env.TOTP_SECRET;
-    test.skip(!secret, 'TOTP_SECRET not set — run record-login-gif.sh --mfa');
+test('mfa login and remembered device', async ({ page }) => {
+    test.setTimeout(240_000);
 
     await page.addInitScript(CURSOR_OVERLAY);
-    await page.addInitScript(BANNER_OVERLAY);
+    await page.addInitScript(KEY_OVERLAY);
 
-    // Evidence that the mechanism — not luck — is what carries the login: the page
-    // asked the proxy which account it belongs to, and got an answer.
+    // Evidence that the mechanism — not luck — carries the remembered login.
     const hints: string[] = [];
     page.on('request', (request) => {
         if (request.url().includes('/vwml/remember-hint')) {
@@ -138,121 +157,95 @@ test('remembered device', async ({ page, context }) => {
         hints.push(line);
     });
 
-    // ---------------------------------------------------------------- 1. MFA
-    await loginThroughIdp(page, users.user1, (ms) => beat(page, ms), { stopAt2fa: true });
-    await banner(page, 'SSO login · second factor required');
+    // ------------------------------------------------------ initial login
+    await loginThroughIdp(page, users.user1, (ms) => beat(page, ms));
+    await beat(page, 1_000);
+    await skipTour(page);
+    await beat(page, 700);
 
-    await beat(page, 1_400);
+    // ------------------------------------------- enable MFA through the UI
+    const totpKey = await enableAuthenticatorMfa(page);
 
-    // The provider list renders first; the code field comes with it.
-    const code = page.locator('#code, input[formcontrolname="code"], input[inputmode="numeric"], input[type="text"]').first();
-    await code.waitFor({ state: 'visible', timeout: 45_000 });
-    await beat(page, 600);
+    // ------------------------------- drop session, F5 → MFA login + remember
+    await page.goto('/#/vault');
+    await beat(page, 900);
+    await skipTour(page);
+    await dropAppSession(page);
+    await beat(page, 300);
+    await pressF5(page);
 
-    // "Don't ask again on this device for 30 days" — the box the whole feature
-    // hangs on. `bit-checkbox` renders a real input but keeps it visually hidden
-    // behind the styled control, so it has to be checked with `force`.
+    const challenged = await page.waitForURL(/#\/(2fa|two-factor)/, { timeout: 90_000 })
+        .then(() => true).catch(() => false);
+    console.log(`[demo] after F5 with MFA enabled: ${challenged ? 'two-step screen' : page.url()}`);
+    expect(challenged, 'the MFA-enabled account has to be challenged after F5').toBe(true);
+    await beat(page, 800);
+
+    const codeSelector = '#code, input[formcontrolname="code"], input[inputmode="numeric"], input[type="text"]';
+    await page.locator(codeSelector).first().waitFor({ state: 'visible', timeout: 30_000 });
+    await typeInto(page, codeSelector, totp(totpKey), 80);
+    await beat(page, 700);
+
     const remember = page.locator('input[formcontrolname="remember"]');
     await remember.waitFor({ state: 'attached', timeout: 15_000 });
-
-    await code.click();
-    await beat(page, 300);
-    const otp = totp(secret!);
-    await code.pressSequentially(otp, { delay: 90 });
-    await beat(page, 900);
-
-    await banner(page, 'ticking "don\'t ask again on this device for 30 days"');
     await remember.check({ force: true });
     expect(await remember.isChecked(), 'the remember box has to be ticked for the token to exist').toBe(true);
-    await beat(page, 1_200);
+    await beat(page, 1_000);
 
-    await banner(page, 'second factor accepted');
     await page.getByRole('button', { name: /continue|log in|verify|submit|enter/i }).first()
         .click({ timeout: 30_000 });
     await page.waitForURL(/#\/(vault|setup-extension)/, { timeout: 60_000 });
-    await passOnboarding(page);
+    await page.waitForLoadState('networkidle').catch(() => {});
+    await skipTour(page);
     await page.waitForURL(/#\/vault/, { timeout: 30_000 }).catch(async () => {
         await page.goto('/#/vault').catch(() => {});
     });
-    await page.waitForLoadState('networkidle').catch(() => {});
+    await beat(page, 1_000);
     await skipTour(page);
-    await beat(page, 1_200);
 
-    expect(page.url()).toMatch(/#\/vault/);
-    await banner(page, 'vault open · device remembered');
-    await beat(page, 1_400);
+    // --------------------------------------------------- create credential
+    await createLoginItem(page);
 
-    // ------------------------------------------- 2. F5 without the second factor
-    await banner(page, 'F5 · app session dropped, cookies kept');
-    await beat(page, 1_200);
-    const record = await page.evaluate(() => {
-        const out: string[] = [];
-        for (let i = 0; i < localStorage.length; i++) {
-            const key = localStorage.key(i) ?? '';
-            if (!/twofactor/i.test(key)) continue;
-            const raw = localStorage.getItem(key) ?? '';
-            let parsed: any = null;
-            try { parsed = JSON.parse(raw); } catch { /* not json */ }
-            const shape = parsed && typeof parsed === 'object'
-                ? Object.entries(parsed).map(([k, v]) => `${k} (len ${String(v).length})`)
-                : `len ${raw.length}`;
-            out.push(`${key}: ${shape}`);
-        }
-        return out;
-    });
-    console.log(`[demo] remember-token storage: ${record.join(' | ') || '(none)'}`);
-
+    // --------------------------------- F5 → remembered device skips 2FA
     const removed = await dropAppSession(page);
-    console.log(`[demo] dropped ${removed} localStorage keys`);
+    console.log(`[demo] dropped ${removed} localStorage keys (remember token kept)`);
+    await beat(page, 400);
 
-    await banner(page, 're-authenticating through the IdP…');
-    await page.goto('/', { waitUntil: 'domcontentloaded' });
-    // What the injected bootstrap decided to do with the account hint.
-    await page.waitForTimeout(2_500);
-    console.log(`[demo] url after reload: ${page.url()}`);
-    console.log('[demo] sso state keys:', await page.evaluate(() => Object.keys(sessionStorage)
-        .filter((k) => /sso/i.test(k))
-        .map((k) => `${k}=${(sessionStorage.getItem(k) ?? '').slice(0, 50)}`)
-        .join(' | ') || '(none)'));
+    const cdp = await page.context().newCDPSession(page).catch(() => null);
+    if (cdp) {
+        await cdp.send('Network.enable').catch(() => {});
+        await cdp.send('Network.emulateNetworkConditions', {
+            offline: false, latency: 180,
+            downloadThroughput: 3 * 1024 * 1024, uploadThroughput: 1024 * 1024,
+        }).catch(() => {});
+    }
+
+    await pressF5(page);
 
     const backIn = await page.waitForURL(/#\/vault/, { timeout: 90_000 })
         .then(() => true).catch(() => false);
     console.log(`[demo] reload with the remembered device: ${backIn ? 'vault' : page.url()}`);
     expect(backIn, 'the remember token should have carried this login').toBe(true);
 
-    // Not luck: the page asked the proxy which account it belongs to, and the proxy
-    // answered with an email — never with a token.
+    await page.waitForLoadState('networkidle').catch(() => {});
+    if (cdp) {
+        await cdp.send('Network.emulateNetworkConditions', {
+            offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1,
+        }).catch(() => {});
+        await cdp.detach().catch(() => {});
+    }
+
     const answered = hints.filter((h) => h.startsWith('200')).length;
     console.log(`[demo] remember-hint: ${hints.join(' | ') || '(none)'}`);
     expect(answered, 'the page has to learn its account from the proxy').toBeGreaterThan(0);
 
-    await page.waitForLoadState('networkidle').catch(() => {});
+    await beat(page, 900);
     await skipTour(page);
-    await beat(page, 1_000);
-    await banner(page, 'no second factor — the browser presented its remember token');
-    await beat(page, 1_800);
 
-    // ------------------------- 3. control: the token is what skips the factor
-    await banner(page, "deleting this browser's remember token · same F5 again");
-    await beat(page, 1_300);
-    await page.evaluate(() => {
-        Object.keys(localStorage)
-            .filter((key) => key.includes('emailTwoFactorTokenRecord'))
-            .forEach((key) => localStorage.removeItem(key));
-    });
-    await dropAppSession(page);
-
-    await banner(page, 're-authenticating… the vault must ask again');
-    await page.goto('/', { waitUntil: 'domcontentloaded' });
-
-    const challenged = await page.waitForURL(/#\/(2fa|two-factor)/, { timeout: 90_000 })
-        .then(() => true).catch(() => false);
-    const challengedByField = challenged
-        || await page.locator('input[formcontrolname="code"]').first().isVisible().catch(() => false);
-    console.log(`[demo] reload without the token: ${challengedByField ? 'challenged' : page.url()}`);
-    expect(challengedByField, 'without its token the browser must be challenged again').toBe(true);
-
-    await beat(page, 1_400);
-    await banner(page, 'second factor back — the hint alone cannot skip it');
+    // ------------------------------------------------- read the credential
+    await ensureItemViewOpen(page);
+    await beat(page, 700);
+    await revealPassword(page);
     await beat(page, 2_000);
+
+    expect(page.url()).toMatch(/#\/vault/);
 });

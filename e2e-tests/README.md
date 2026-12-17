@@ -121,17 +121,22 @@ docker compose --profile e2e --profile keycloak --env-file test.env down
 animation the main README embeds.
 
 ```bash
-./record-login-gif.sh          # release build; uses docker or podman, whichever works
+./record-login-gif.sh          # release build; writes ../docs/assets/login.gif
 ./record-login-gif.sh --debug  # faster compile, same recording
-./record-login-gif.sh --keep   # keep Keycloak/Vaultwarden/proxy up for debugging
+./record-login-gif.sh --mfa    # writes ../docs/assets/mfa-login.gif
+./record-login-gif.sh --keep   # keep Keycloak/Vaultwarden/proxy/mailpit up for debugging
 ```
 
 It is independent of `run-e2e-tests.sh` and of `playwright.config.ts`: it starts
-the three services itself (Keycloak `:18080`, Vaultwarden `:18000`, proxy TLS
-`:18443`), seeds a throwaway account with `demo/login_gif.spec.ts` (video off),
-then films a returning-user login with `playwright.demo.config.ts` (Chromium,
-video on — Playwright cannot record video in Firefox) and converts the `.webm`
-with `ffmpeg`. Logs and the raw video stay in `.demo-run/` (gitignored).
+the services itself (Keycloak `:18080`, Vaultwarden `:18000`, proxy TLS `:18443`,
+Mailpit HTTP `:8025` / SMTP `:1025`), seeds a throwaway account with
+`demo/01-seed.spec.ts` (video off), films `demo/02-login.spec.ts` (or, with
+`--mfa`, `demo/03-remember-device.spec.ts` which enables MFA through the UI and
+reads the email verification code from Mailpit) using `playwright.demo.config.ts`
+(Chromium, video on — Playwright cannot record video in Firefox), and converts
+the `.webm` with `ffmpeg`. Overlays are the cursor and a keycap shown only when a
+key is pressed (e.g. `F5`), never caption text. Logs and the raw video stay in
+`.demo-run/` (gitignored).
 
 ## Directory Structure
 
@@ -154,9 +159,11 @@ e2e-tests/
 ├── playwright.config.ts     # Projects: sso-setup → sso-e2e → sso-teardown
 ├── playwright.demo.config.ts # GIF recorder only (Chromium, video on)
 ├── demo/
-│   └── login_gif.spec.ts    # seeds an account, then films a returning login
+│   ├── 01-seed.spec.ts      # seeds the account (video off)
+│   ├── 02-login.spec.ts     # films login → create credential → F5 → read it
+│   └── 03-remember-device.spec.ts  # --mfa: enables MFA, TOTP + remember, F5, read
 ├── package.json
 ├── run-e2e-tests.sh         # Single command entry point
-├── record-login-gif.sh      # Writes ../docs/assets/login.gif
+├── record-login-gif.sh      # Writes ../docs/assets/login.gif (--mfa → mfa-login.gif)
 └── README.md
 ```
