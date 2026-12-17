@@ -198,6 +198,9 @@ vaultwarden:
     pkce: "true"
   # Extra env vars as key: value pairs
   extraEnv: {}
+  # Extra env sources for the Vaultwarden container (e.g. SMTP_PASSWORD from a
+  # Secret). Same shape as the proxy's top-level `extraEnvFrom`.
+  extraEnvFrom: []
   # External (PostgreSQL) database URL — overrides SQLite default
   # When set, Vaultwarden uses this database instead of the bundled SQLite.
   databaseUrl:
