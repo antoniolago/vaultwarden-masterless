@@ -18,6 +18,7 @@ copy. This page explains what each one decides.
 | `AUTO_SSO_ENABLED` | Send the web vault entry point straight into `/#/sso?identifier=…`; with `SSO_ONLY=true` the Vaultwarden login screen never appears | `false` |
 | `AUTO_SSO_IDENTIFIER` | Identifier used by that redirect | `vaultwarden` |
 | `SSO_EMAIL_HINT` | Tell the page which account it is logging in, so the client reuses the "remember this device" token it already holds. See [SSO_REMEMBER_DEVICE.md](./SSO_REMEMBER_DEVICE.md) | `true` |
+| `VW_DATABASE_URL` | Vaultwarden's database (`sqlite:` path or `postgres://`), read only for the remember hint. Falls back to `PROVISIONING_CONFIG.databaseUrl` | *(empty)* |
 | `PROVISIONING_CONFIG` | JSON: IdP group → organisation / collection mapping. See [AUTO_SSO_AND_GROUP_PROVISIONING.md](./AUTO_SSO_AND_GROUP_PROVISIONING.md) | *(empty — disabled)* |
 | `DOMAIN` | Public URL, used by the auto-SSO cookie and by `/version` | *(empty)* |
 | `TLS_CERT_FILE` / `TLS_KEY_FILE` | Serve HTTPS directly instead of behind a terminator | *(empty — plain HTTP)* |

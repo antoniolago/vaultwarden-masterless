@@ -19,6 +19,8 @@
 #
 # Usage
 #   ./record-login-gif.sh                 # release build, writes ../docs/assets/login.gif
+#   ./record-login-gif.sh --mfa           # film the 2FA "remember this device" scenario
+#                                         # (writes ../docs/assets/trusted-device-login.gif)
 #   ./record-login-gif.sh --debug         # debug build (much faster to compile)
 #   ./record-login-gif.sh --keep          # leave the stack running afterwards
 #   ./record-login-gif.sh --out /tmp/a.gif --width 1000 --fps 15
@@ -33,8 +35,9 @@ cd "$SCRIPT_DIR"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 WORK="$SCRIPT_DIR/.demo-run"
-OUT="$ROOT/docs/assets/login.gif"
+OUT=""
 PROFILE="release"
+MFA=0
 WIDTH=900
 FPS=12
 KEEP=0
@@ -44,6 +47,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --debug)   PROFILE="debug"; shift ;;
         --keep)    KEEP=1; shift ;;
+        --mfa)     MFA=1; shift ;;
         --out)     OUT="$2"; shift 2 ;;
         --width)   WIDTH="$2"; shift 2 ;;
         --fps)     FPS="$2"; shift 2 ;;
@@ -52,6 +56,14 @@ while [[ $# -gt 0 ]]; do
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
+
+if [[ -z "$OUT" ]]; then
+    if [[ $MFA -eq 1 ]]; then
+        OUT="$ROOT/docs/assets/trusted-device-login.gif"
+    else
+        OUT="$ROOT/docs/assets/login.gif"
+    fi
+fi
 
 # Ports (must be free)
 KC_PORT=18080
@@ -207,6 +219,8 @@ TLS_CERT_FILE="$WORK/keys/tls.crt" \
 TLS_KEY_FILE="$WORK/keys/tls.key" \
 AUTO_SSO_ENABLED="${AUTO_SSO_ENABLED:-true}" \
 AUTO_SSO_IDENTIFIER="${AUTO_SSO_IDENTIFIER:-vaultwarden}" \
+SSO_EMAIL_HINT=true \
+VW_DATABASE_URL="$WORK/vwdata/db.sqlite3" \
 LOG_LEVEL=info \
 "$BIN" > "$WORK/masterless.log" 2>&1 &
 ML_PID=$!
@@ -241,13 +255,49 @@ if ! "$PW_FFMPEG" -version >/dev/null 2>&1; then
     ln -sf "$(command -v ffmpeg)" "$PW_FFMPEG"
 fi
 
-rm -rf "$WORK/video"
-set +e
-DOMAIN="https://127.0.0.1:$ML_PORT" \
-TEST_USER="$VW_USER" TEST_USER_PASSWORD="$VW_PASS" TEST_USER_MAIL="$VW_MAIL" \
-bunx playwright test --config playwright.demo.config.ts --output "$WORK/video"
-PW_EXIT=$?
-set -e
+if [[ $MFA -eq 1 ]]; then
+    # The 2FA scenario needs an account that already has TOTP enrolled. Seed the
+    # account first (not filmed), then write the authenticator row into
+    # Vaultwarden's SQLite exactly as Vaultwarden does (atype 0, base32 secret).
+    say "Seeding the account for the 2FA scenario"
+    DOMAIN="https://127.0.0.1:$ML_PORT" \
+    TEST_USER="$VW_USER" TEST_USER_PASSWORD="$VW_PASS" TEST_USER_MAIL="$VW_MAIL" \
+    bunx playwright test --config playwright.demo.config.ts 01-seed.spec.ts --reporter=list >/dev/null
+    python3 - "$WORK/vwdata/db.sqlite3" "$VW_MAIL" <<'PY'
+import sqlite3, sys, uuid
+db, email = sys.argv[1], sys.argv[2]
+secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+conn = sqlite3.connect(db)
+row = conn.execute("SELECT uuid FROM users WHERE lower(email)=lower(?)", (email,)).fetchone()
+if not row:
+    raise SystemExit(f"seed account {email} not found in {db}")
+user = row[0]
+exists = conn.execute("SELECT 1 FROM twofactor WHERE user_uuid=? AND atype=0", (user,)).fetchone()
+if not exists:
+    conn.execute(
+        "INSERT INTO twofactor (uuid, user_uuid, atype, enabled, data, last_used) VALUES (?,?,0,1,?,0)",
+        (str(uuid.uuid4()), user, secret),
+    )
+    conn.commit()
+conn.close()
+PY
+    rm -rf "$WORK/video"
+    set +e
+    DOMAIN="https://127.0.0.1:$ML_PORT" \
+    TEST_USER="$VW_USER" TEST_USER_PASSWORD="$VW_PASS" TEST_USER_MAIL="$VW_MAIL" \
+    TOTP_SECRET=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP \
+    bunx playwright test --config playwright.demo.config.ts 03-remember-device.spec.ts --output "$WORK/video"
+    PW_EXIT=$?
+    set -e
+else
+    rm -rf "$WORK/video"
+    set +e
+    DOMAIN="https://127.0.0.1:$ML_PORT" \
+    TEST_USER="$VW_USER" TEST_USER_PASSWORD="$VW_PASS" TEST_USER_MAIL="$VW_MAIL" \
+    bunx playwright test --config playwright.demo.config.ts --output "$WORK/video"
+    PW_EXIT=$?
+    set -e
+fi
 
 if [[ $PW_EXIT -ne 0 ]]; then
     echo "Playwright exited $PW_EXIT — service logs follow" >&2

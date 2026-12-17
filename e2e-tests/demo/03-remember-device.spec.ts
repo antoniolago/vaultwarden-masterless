@@ -111,12 +111,9 @@ test.use({ video: 'on' });
 // account it is logging in so the client can find the copy it stores itself
 // (docs/SSO_REMEMBER_DEVICE.md). Asserted here end to end: the second login goes
 // straight to the vault, and the proxy's hint is what made it possible.
-// Known-failing reproduction, not a gate: the proxy answers the account hint and the
-// client still does not send its remember token on the SSO code exchange. `fixme`
-// keeps the scenario runnable while TESTS-RESULTS.md records why it is red.
-test.fixme('remembered device', async ({ page, context }) => {
+test('remembered device', async ({ page, context }) => {
     const secret = process.env.TOTP_SECRET;
-    expect(secret, 'TOTP_SECRET must be set (record-login-gif.sh --mfa does it)').toBeTruthy();
+    test.skip(!secret, 'TOTP_SECRET not set — run record-login-gif.sh --mfa');
 
     await page.addInitScript(CURSOR_OVERLAY);
     await page.addInitScript(BANNER_OVERLAY);
@@ -213,9 +210,9 @@ test.fixme('remembered device', async ({ page, context }) => {
     // What the injected bootstrap decided to do with the account hint.
     await page.waitForTimeout(2_500);
     console.log(`[demo] url after reload: ${page.url()}`);
-    console.log('[demo] sso state keys:', await page.evaluate(() => Object.keys(localStorage)
+    console.log('[demo] sso state keys:', await page.evaluate(() => Object.keys(sessionStorage)
         .filter((k) => /sso/i.test(k))
-        .map((k) => `${k}=${(localStorage.getItem(k) ?? '').slice(0, 50)}`)
+        .map((k) => `${k}=${(sessionStorage.getItem(k) ?? '').slice(0, 50)}`)
         .join(' | ') || '(none)'));
 
     const backIn = await page.waitForURL(/#\/vault/, { timeout: 90_000 })
@@ -232,7 +229,7 @@ test.fixme('remembered device', async ({ page, context }) => {
     await page.waitForLoadState('networkidle').catch(() => {});
     await skipTour(page);
     await beat(page, 1_000);
-    await banner(page, 'no second factor — the proxy carried the remember token');
+    await banner(page, 'no second factor — the browser presented its remember token');
     await beat(page, 1_800);
 
     // ------------------------- 3. control: the token is what skips the factor
@@ -256,6 +253,6 @@ test.fixme('remembered device', async ({ page, context }) => {
     expect(challengedByField, 'without its token the browser must be challenged again').toBe(true);
 
     await beat(page, 1_400);
-    await banner(page, 'second factor back — the proxy alone cannot skip it');
+    await banner(page, 'second factor back — the hint alone cannot skip it');
     await beat(page, 2_000);
 });

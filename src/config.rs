@@ -119,10 +119,11 @@ impl Config {
                     raw.trim().to_ascii_lowercase().as_str(),
                     "1" | "true" | "yes" | "on"
                 ),
-                // Off by default: the endpoint works, but the web vault does not
-                // consume the answer on the SSO-code path yet, so enabling it buys
-                // nothing today. See TESTS-RESULTS.md.
-                Err(_) => false,
+                // On by default: without the hint the web vault never looks up
+                // its own remember token on an SSO login. The endpoint needs the
+                // Vaultwarden database (VW_DATABASE_URL / PROVISIONING_CONFIG) and
+                // simply answers 404 without it.
+                Err(_) => true,
             },
             provisioning: match env::var("PROVISIONING_CONFIG") {
                 Ok(raw) if !raw.trim().is_empty() => Some(

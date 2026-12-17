@@ -60,7 +60,8 @@ pub const APP_ID_STORAGE_KEY: &str = "global_applicationId_appId";
 /// round-trip (`SsoLoginService.getSsoEmail()`: global state definition
 /// `ssoLogin`, key `ssoEmail`, stored as `global_<definition>_<key>`). The route
 /// parameter alone does not survive the redirect, so the value is written here
-/// before leaving the page.
+/// before leaving the page — in `sessionStorage`, because on web the `disk`
+/// storage location is `window.sessionStorage`.
 pub const SSO_EMAIL_STORAGE_KEY: &str = "global_ssoLogin_ssoEmail";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -174,23 +175,26 @@ pub fn bootstrap_snippet(identifier: &str, auto_redirect: bool, hint_path: Optio
   }}
   // The web vault keys its own "remember this device" token by account email and
   // only looks it up when the login already knows the email — which an SSO login
-  // never asks for, so the checkbox does nothing there. The page takes the email
-  // as a route parameter, so hand over the account this browser belongs to; the
-  // client then presents the token it already has. Nothing here can skip a
+  // never asks for, so the checkbox does nothing there. Hand over the account
+  // this browser belongs to (route parameter + the app's own pre-SSO state key),
+  // and the client presents the token it already has. Nothing here can skip a
   // factor: a browser without a token sends nothing and is asked, as before.
   function startSso(email) {{
     var url = "#/sso?identifier=" + enc;
-    if (email) {{
-      url += "&email=" + encodeURIComponent(email);
-      // The app re-reads this at the IdP callback — the route parameter is gone by
-      // then — and uses it to find the remember token it stored for that account.
-      // State values are serialized with JSON.stringify before they reach
-      // localStorage (`HtmlStorageService.save`), so the value has to carry its
-      // quotes: the reader runs JSON.parse first and only then the key's own
-      // deserializer (`ssoEmail` is identity, so a raw address makes JSON.parse
-      // throw and the lookup silently yields no email).
-      try {{ window.localStorage.setItem("{sso_email_key}", JSON.stringify(email)); }} catch (e) {{}}
-    }}
+    // The app re-reads the account at the IdP callback, where the route parameter
+    // is gone. The web vault keeps `SSO_EMAIL` in the state definition `ssoLogin`
+    // whose storage location is "disk" — on web that is `window.sessionStorage`
+    // (`OBSERVABLE_DISK_STORAGE`, core.module.ts), and the state layer stores
+    // values with JSON.stringify (`WindowStorageService.save`). sessionStorage,
+    // not localStorage: the token lookup still starts from the email read there.
+    try {{
+      if (email) {{
+        url += "&email=" + encodeURIComponent(email);
+        window.sessionStorage.setItem("{sso_email_key}", JSON.stringify(email));
+      }} else {{
+        window.sessionStorage.removeItem("{sso_email_key}");
+      }}
+    }} catch (e) {{}}
     window.location.hash = url;
   }}
   var sso = function () {{
@@ -461,8 +465,8 @@ mod tests {
         assert!(s.contains("JSON.parse"), "the state layer may wrap the value in JSON");
         assert!(s.contains("global_ssoLogin_ssoEmail"), "the account email survives the redirect");
         assert!(
-            s.contains("localStorage.setItem(\"global_ssoLogin_ssoEmail\", JSON.stringify(email))"),
-            "the state layer deserializes with JSON.parse first, so the email must be JSON-encoded"
+            s.contains("sessionStorage.setItem(\"global_ssoLogin_ssoEmail\", JSON.stringify(email))"),
+            "the web vault stores this state in sessionStorage and JSON-encodes it"
         );
         // Feature off: the attribute is empty and the script never asks.
         let off = bootstrap_snippet("lag0", true, None);

@@ -1,11 +1,12 @@
 # "Remember this device" on SSO logins
 
-> **Status: investigated, not solved.** The endpoint below works and is tested, but on
-> web vault 2026.10.1 the client does not perform its remember-token lookup on the SSO
-> code exchange, so handing it the account email changes nothing a user can feel.
-> `SSO_EMAIL_HINT` defaults to **off** for that reason and the pull request is a draft.
-> `TESTS-RESULTS.md` records the run, the captured token request and what it rules out.
-> The rest of this page describes the mechanism and what it would take to finish it.
+> **Status: working end to end.** Verified on Vaultwarden 1.37.5 (web vault
+> 2026.10.1) + Keycloak 26.3.4: the first SSO login asks for TOTP, the second
+> reload with "remember this device" ticked goes straight to the vault. The one
+> detail that made the difference: the web vault stores its pre-SSO account email
+> in `sessionStorage` (`global_ssoLogin_ssoEmail`), not `localStorage`, because
+> the `ssoLogin` state definition lives in the web client's `disk` location, which
+> is `window.sessionStorage`. `TESTS-RESULTS.md` records the run.
 
 Vaultwarden's **"Remember this device for 30 days"** checkbox does not work when the
 web vault logs in through SSO. This page explains why, and what this proxy does
@@ -52,20 +53,30 @@ token for that account").
 
 ## What the proxy does
 
-The web vault *accepts* the email as a route parameter:
+The web vault reads the email from the route parameter and, when the IdP sends
+the browser back, from its own pre-SSO state:
 
 ```js
 // SsoComponent.ngOnInit
 this.email = params.email ?? await this.ssoLoginService.getSsoEmail();
 ```
 
-So the fix is one query parameter. The auto-SSO bootstrap that this proxy already
-injects into the web vault document now:
+`ssoLogin` is a global state definition stored with `deserializer: state => state`
+under the key `global_ssoLogin_ssoEmail`. On the web client the `disk` storage
+location (`OBSERVABLE_DISK_STORAGE`) is `window.sessionStorage`
+(`core.module.ts`), and the storage layer JSON-stringifies every value
+(`WindowStorageService.save`). That is the key piece: writing the email to
+`localStorage` is invisible to the app, because it reads `sessionStorage`.
+
+So the auto-SSO bootstrap that this proxy already injects into the web vault
+document now:
 
 1. reads the device identifier the client will itself send as
    `deviceIdentifier` (local storage `global_applicationId_appId`);
 2. asks the proxy, same origin, `GET /vwml/remember-hint?device=<uuid>`;
-3. appends `&email=<address>` to the `#/sso` route when the answer is an email.
+3. appends `&email=<address>` to the `#/sso` route **and** writes
+   `sessionStorage["global_ssoLogin_ssoEmail"] = JSON.stringify(email)` so the
+   account survives the IdP round-trip.
 
 The page then finds **its own** token, presents it, and Vaultwarden validates it
 exactly as it does for a password login. Nothing is injected into the request,
@@ -109,11 +120,13 @@ bodies out of logs).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SSO_EMAIL_HINT` | `false` | Answer the hint and append `&email=` to the SSO route. Off by default: see the status note above. |
+| `SSO_EMAIL_HINT` | `true` | Answer `/vwml/remember-hint` and hand the account email to the page. |
+| `VW_DATABASE_URL` | *(from `PROVISIONING_CONFIG.databaseUrl`)* | Vaultwarden's database (`sqlite:` path or `postgres://`), where `devices.twofactor_remember` lives. |
 
-The lookup needs Vaultwarden's database, which `PROVISIONING_CONFIG` already
-provides (`databaseUrl`). Without it the endpoint answers `404`, the page starts
-SSO without an email, and logins behave exactly as before — no error, no delay.
+Without a database URL the endpoint answers `404`, the page starts SSO without
+an email, and logins behave exactly as before — no error, no delay. The
+`device` query parameter is only accepted when it is UUID-shaped; devices without
+a live `twofactor_remember` get `404`.
 
 ## Verifying it
 

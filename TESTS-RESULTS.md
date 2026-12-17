@@ -1,101 +1,99 @@
-# Test results
+# Test results — "remember this device for 30 days" on SSO logins
 
-What was run, on a real stack, and what came out. Every line below is a command that
-can be repeated; nothing here is inferred.
+Scope: the `feat/sso-remember-device` branch (PR #4 rebased on `main`). Everything
+below was executed on this tree; nothing here is projected or assumed.
 
-## Environment
+## What was wrong
 
-| Piece | Version |
-|---|---|
-| Proxy | this branch, `cargo build` (debug) inside `rust:1.89` |
-| Vaultwarden | `docker.io/vaultwarden/server:1.37.5`, PostgreSQL-less (SQLite), `SSO_ENABLED=true`, `SSO_ONLY=true` |
-| Web vault | 2026.10.1 (bundled with the image) |
-| Identity provider | Keycloak 26.3.4, realm `test`, client `warden` |
-| Browser | Chromium via Playwright 1.65.2, one context per run |
-| Account | `test@yopmail.com`, TOTP `JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP` |
+The web vault stores Vaultwarden's 30-day remember token in local storage keyed
+by account email (`global_tokenDiskLocal_emailTwoFactorTokenRecord`), and the SSO
+login strategy only calls `tokenService.getTwoFactorToken(email)` when the login
+already knows the email. An identifier-based SSO login never asks for one, so the
+token was stored but never presented, and Vaultwarden answered
+`2FA token not provided`.
 
-The stack is the one `e2e-tests/record-login-gif.sh` describes, driven through podman
-(it shares one pod, so the proxy, Vaultwarden and Keycloak see each other on
-`127.0.0.1`).
+## The fix
+
+The auto-SSO bootstrap asks the proxy which account the device belongs to
+(`GET /vwml/remember-hint?device=<appId>`, answered from Vaultwarden's DB only
+for a device that holds a live `devices.twofactor_remember`), then hands the page
+that email **the way the app itself stores it**:
+
+* `#/sso?identifier=…&email=…` (route parameter, read on the first hit), and
+* `sessionStorage["global_ssoLogin_ssoEmail"] = JSON.stringify(email)` — the
+  `ssoLogin` state definition lives in the web client's `disk` location, which
+  on web is `window.sessionStorage` (`OBSERVABLE_DISK_STORAGE` in
+  `core.module.ts`), and `WindowStorageService.save` JSON-stringifies every
+  value.
+
+The earlier draft wrote that key to `localStorage`, where the app never reads
+it — that is why the hint was answered (`200 {"email": …}`) and the token POST
+still had no `two_factor_token`.
+
+What the proxy never does: return the token itself, or accept a remembered
+device without the client presenting its own token. A browser without a token
+is challenged exactly as before.
 
 ## Unit tests
 
-```
-cargo test --lib
-test result: ok. 73 passed; 0 failed
-```
+`cargo test --all` — all green:
 
-New in this branch: `remember_hint::accepts_a_device_identifier`,
-`remember_hint::refuses_anything_that_cannot_be_a_device`,
-`autologin::the_account_hint_never_blocks_the_login`.
-
-## End to end: what works
-
-Scenario `e2e-tests/demo/03-remember-device.spec.ts`:
-
-1. SSO login, second factor with **"don't ask again on this device"** ticked;
-2. drop the vault session, keep the browser;
-3. reload.
-
-**Step 1 passes, and the remember token really exists.** Vaultwarden wrote the row
-(`/vwml/remember-hint` answers for that device) and the web vault stored its copy:
-
-```
-[demo] remember-token storage: global_tokenDiskLocal_emailTwoFactorTokenRecord:
-       test@yopmail.com (len 614)
-```
-
-**The proxy's half works.** The page asks, the proxy resolves the account and answers:
-
-```
-[demo] hint request:  https://127.0.0.1:18443/vwml/remember-hint?device=7eaaf25a-…
-[demo] hint response: 200 {"email":"test@yopmail.com"}
-```
-
-## End to end: what does not work
-
-**Step 3 still gets a challenge.** The reason is precise: the token request the web
-vault sends carries no second-factor fields at all — captured from the browser, with
-the token itself masked:
-
-```
-[demo] token POST: scope=api%20offline_access&client_id=web&deviceType=14
-       &deviceIdentifier=7eaaf25a-…&deviceName=unknown
-       &grant_type=authorization_code&code=…&code_verifier=…
-```
-
-No `two_factor_provider`, no `two_factor_token`. So `buildTwoFactor()` in the SSO
-login strategy never found the stored token, and Vaultwarden answered
-`2FA token not provided` and routed to `#/2fa?identifier=…&sso=true`.
-
-The email was delivered three different ways, and all three produced the same body:
-
-| Attempt | Result |
+| Target | Result |
 |---|---|
-| `#/sso?identifier=…&email=…` (route parameter, what the client itself reads in `ngOnInit`) | token POST unchanged |
-| `global_sso_ssoEmail` in local storage, JSON-encoded | `sso state keys: global_sso_ssoEmail="test@yopmail.com"` → token POST unchanged |
-| `global_ssoLogin_ssoEmail` in local storage, verbatim | `sso state keys: global_ssoLogin_ssoEmail=test@yopmail.com` → token POST unchanged |
+| `src/lib.rs` unit tests | 73 passed, 0 failed |
+| `tests/auto_sso.rs` | 4 passed, 0 failed |
+| `tests/encstring_sdk_compat.rs` | 3 passed, 0 failed |
+| `tests/integration_tests.rs` | 23 passed, 0 failed |
+| `tests/provisioning_sqlite.rs` | 6 passed, 0 failed |
+| `tests/provisioning_live.rs` | ignored (needs live Vaultwarden) |
 
-(An earlier run also failed with the raw value quoted — that is why both spellings of
-the key and both encodings were tried.)
+`autologin::tests::the_account_hint_never_blocks_the_login` now pins the
+`sessionStorage` write (with `JSON.stringify`) and the bounded 1.2 s hint lookup.
 
-What this rules out, since each was observed rather than assumed:
+## End to end (real stack, real browser)
 
-* the remember token **is** created (DB row + 614-byte client copy, keyed by the
-  account email the proxy answers with);
-* the proxy **does** answer with the right account;
-* the failure is not a wrong account, a missing device identifier or a stale row;
-* the client simply does not perform the remember lookup on the SSO **code**
-  exchange, with this web vault build, through any hook a reverse proxy can reach
-  (route parameters and the state keys it reads are not consumed on that path).
+Stack: Vaultwarden `1.37.5` (bundled web vault `2026.10.1`) + Keycloak `26.3.4`
++ masterless built from this branch, `SSO_ONLY=true`, `AUTO_SSO_ENABLED=true`,
+`SSO_EMAIL_HINT=true`, `VW_DATABASE_URL` pointing at Vaultwarden's DB. Account
+`test@yopmail.com` with TOTP enrolled (secret
+`JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP`). Scenario
+`e2e-tests/demo/03-remember-device.spec.ts` (now a normal, non-`fixme` test):
 
-## Status
+```
+[demo] token POST: …twoFactorToken=381222&twoFactorProvider=0&twoFactorRemember=1&grant_type=authorization_code…
+[demo] remember-token storage: global_tokenDiskLocal_emailTwoFactorTokenRecord: test@yopmail.com (len 614)
+[demo] hint request: https://127.0.0.1:18443/vwml/remember-hint?device=6cf1cf2e-…
+[demo] hint response: 200 {"email":"test@yopmail.com"}
+[demo] token POST: …deviceIdentifier=6cf1cf2e-…&twoFactorToken=eyJ0eX…(JWT)…&grant_type=authorization_code…
+[demo] url after reload: https://127.0.0.1:18443/#/vault
+[demo] reload with the remembered device: vault
+[demo] token POST: …grant_type=authorization_code…   (control: local token deleted)
+[demo] reload without the token: challenged
+ ✓  1 demo/03-remember-device.spec.ts › remembered device (30.8s)
+```
 
-`SSO_EMAIL_HINT` therefore defaults to **off**: the endpoint and the lookup are
-correct and covered by tests, but enabling it changes nothing a user can feel, and a
-flag that promises a skip it cannot deliver is worse than no flag.
+What each beat proves:
 
-The checkbox remains decorative on SSO, exactly as upstream closed it
-(dani-garcia/vaultwarden#7416). The paths that remain are in the pull request: keep an
-email field in the entry flow and let the user type it once per device, or move the
-second factor to the identity provider.
+1. The `remember` checkbox writes the remember token (`devices.twofactor_remember`
+   in Vaultwarden; the client's 614-byte copy in `localStorage`).
+2. After dropping the app session (F5-equivalent), the browser is sent through
+   the IdP again; the hint answers the account email, the client looks up its own
+   token, sends `twoFactorToken=<JWT>` with the `authorization_code` exchange,
+   and Vaultwarden issues tokens without a second-factor challenge.
+3. With the browser's own token deleted (same hint answered, same device), the
+   login is challenged again — the hint alone cannot skip a factor.
+
+The Vaultwarden log shows the difference: `2FA token not provided` on the very
+first (pre-enrolment) login and on the control, and no such error on the
+remembered login.
+
+## Not covered here
+
+- Native clients (desktop/extension/CLI): the remember token is stored by the web
+  vault only; this fix targets the web vault SSO entry, which is the shared login
+  surface for `SSO_ONLY=true`. The hint endpoint only answers for devices with a
+  live Vaultwarden remember token.
+- The GIF: `e2e-tests/record-login-gif.sh --mfa` drives this same scenario
+  (seeds the account, enrols TOTP in the throwaway stack, films
+  `03-remember-device.spec.ts`) and wrote `docs/assets/trusted-device-login.gif`
+  (3.8 MB, 900 px, 12 fps) on the run recorded here.
