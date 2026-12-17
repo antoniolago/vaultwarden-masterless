@@ -14,17 +14,9 @@ encryption keys live server-side, so there is no master password, only your SSO 
 > clients), so pin versions and check `/version`.
 > Read [docs/EXPERIMENTAL.md](./docs/EXPERIMENTAL.md) before anything else.
 
-![Passwordless login: SSO into the vault, create a credential, F5, re-authenticate through the IdP and read the credential back — no master password](./docs/assets/login.gif)
-
-<sub>Recorded from the real stack by [`e2e-tests/record-login-gif.sh`](./e2e-tests/record-login-gif.sh)
-(Keycloak + Vaultwarden + this proxy, `SSO_ONLY=true`): SSO loads the vault, a Login item is created,
-F5 drops the app session and the IdP brings it back, then the item's password is revealed.</sub>
-
-### With MFA enabled
-
 ![MFA flow: enable Authenticator-app 2FA via email code, log in with TOTP and "remember this device", create a credential, F5 skips the second factor, read the credential back](./docs/assets/mfa-login.gif)
 
-<sub>Same flow with MFA on, recorded by [`e2e-tests/record-login-gif.sh --mfa`](./e2e-tests/record-login-gif.sh)
+<sub>recorded by [`e2e-tests/record-login-gif.sh --mfa`](./e2e-tests/record-login-gif.sh)
 (Keycloak + Vaultwarden + masterless + Mailpit for the email verification code): enables the
 authenticator in Settings, logs in with the TOTP code and “remember this device”, then F5 goes
 straight back to the vault through the remember token.</sub>
