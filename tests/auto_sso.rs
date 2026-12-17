@@ -26,9 +26,15 @@ const DOC: &str = "<!doctype html><html><body><app-root></app-root></body></html
 /// Minimal stand-in for Vaultwarden: every request gets the web vault document.
 async fn stub_upstream() -> String {
     let server = HttpServer::new(|| {
-        App::new().default_service(web::to(|_req: HttpRequest| async {
+        App::new()
+            .app_data(web::PayloadConfig::new(20 * 1024 * 1024))
+            .default_service(web::to(|_req: HttpRequest, _body: web::Bytes| async {
             HttpResponse::Ok()
                 .content_type("text/html; charset=utf-8")
+                .insert_header((
+                    "Content-Security-Policy",
+                    "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'",
+                ))
                 .body(DOC)
         }))
     })
@@ -79,6 +85,7 @@ fn state(upstream: &str, auto_sso: bool, identifier: &str) -> web::Data<AppState
         sso_email_hint: true,
         vw_database_url: None,
         provisioning: None,
+        max_request_body_bytes: 16 * 1024 * 1024,
     };
 
     web::Data::new(AppState {
@@ -87,7 +94,7 @@ fn state(upstream: &str, auto_sso: bool, identifier: &str) -> web::Data<AppState
         config: Arc::new(config),
         vw_decoding_key: jsonwebtoken::DecodingKey::from_secret(b"x"),
         http_client: reqwest::Client::new(),
-        sso_cookies: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+        sso_cookies: tokio::sync::Mutex::new(vaultwarden_masterless::api::SsoCookieStore::new()),
         vw_version: tokio::sync::Mutex::new(None),
         provisioning: None,
         vw_db: None,
@@ -210,4 +217,78 @@ async fn disabled_feature_changes_nothing() {
     assert_eq!(resp.status(), 200);
     let body = body_of(resp).await;
     assert!(!body.contains("vwml-autologin"));
+}
+
+
+#[actix_web::test]
+async fn csp_is_kept_and_allows_the_injected_bootstrap() {
+    let upstream = stub_upstream().await;
+    let app = app!(state(&upstream, true, "lag0"));
+
+    let req = test::TestRequest::get()
+        .uri("/")
+        .insert_header(("Accept", "text/html,application/xhtml+xml"))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 200);
+    let csp = resp
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    assert!(csp.contains("default-src 'none'"), "original policy kept: {csp}");
+    assert!(csp.contains("script-src 'self' 'wasm-unsafe-eval' 'sha256-"), "bootstrap hash added: {csp}");
+    let body = body_of(resp).await;
+    assert!(body.contains("vwml-autologin"));
+}
+
+#[actix_web::test]
+async fn csp_passes_through_unchanged_when_no_bootstrap_is_injected() {
+    let upstream = stub_upstream().await;
+    let app = app!(state(&upstream, true, "lag0"));
+
+    let req = test::TestRequest::get()
+        .uri("/")
+        .insert_header(("Accept", "application/json"))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 200);
+    let csp = resp
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    assert_eq!(csp, "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'");
+    let body = body_of(resp).await;
+    assert!(!body.contains("vwml-autologin"));
+}
+
+#[actix_web::test]
+async fn oversized_token_body_is_refused_with_413() {
+    let upstream = stub_upstream().await;
+    let app = app!(state(&upstream, true, "lag0"));
+
+    let req = test::TestRequest::post()
+        .uri("/identity/connect/token")
+        .insert_header(("Content-Type", "application/x-www-form-urlencoded"))
+        .set_payload(vec![b'a'; 1024 * 1024 + 1])
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 413, "token endpoint body is capped at 1 MiB");
+}
+
+#[actix_web::test]
+async fn a_two_megabyte_body_passes_up_to_the_upstream() {
+    let upstream = stub_upstream().await;
+    let app = app!(state(&upstream, true, "lag0"));
+
+    let req = test::TestRequest::post()
+        .uri("/api/some-upload")
+        .insert_header(("Content-Type", "application/octet-stream"))
+        .set_payload(vec![b'a'; 2 * 1024 * 1024])
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 200, "general cap is 16 MiB by default");
 }

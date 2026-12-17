@@ -2,6 +2,7 @@ use actix_web::{web, HttpRequest, HttpResponse};
 use chrono::Utc;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 use crate::auth;
@@ -10,6 +11,68 @@ use crate::crypto::VaultKeyManager;
 use crate::db::Database;
 use crate::errors::{AppError, AppResult};
 use crate::models::{KeyEnrollPayload, KeyRetrievalPayload};
+
+/// How long a captured SSO state→binding-cookie pair is kept, and how many
+/// entries the map may hold before the oldest entry is evicted. The map used to
+/// grow forever (one entry per `/identity/connect/authorize`).
+pub const SSO_COOKIE_TTL: Duration = Duration::from_secs(600);
+pub const SSO_COOKIE_MAX_ENTRIES: usize = 10_000;
+
+/// Bounded, expiring map from OAuth `state` to Vaultwarden's `VW_SSO_BINDING`
+/// cookie value (Istio strips Cookie on the HTTPS→HTTP hop).
+#[derive(Default)]
+pub struct SsoCookieStore {
+    entries: HashMap<String, (String, Instant)>,
+}
+
+impl SsoCookieStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn evict_expired(&mut self, now: Instant) {
+        self.entries
+            .retain(|_, (_, inserted)| now.duration_since(*inserted) <= SSO_COOKIE_TTL);
+    }
+
+    pub fn insert(&mut self, state: String, cookie: String) {
+        self.insert_at(state, cookie, Instant::now());
+    }
+
+    pub fn insert_at(&mut self, state: String, cookie: String, now: Instant) {
+        self.evict_expired(now);
+        if self.entries.len() >= SSO_COOKIE_MAX_ENTRIES {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, inserted))| *inserted)
+                .map(|(key, _)| key.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(state, (cookie, now));
+    }
+
+    pub fn get(&mut self, state: &str) -> Option<String> {
+        self.get_at(state, Instant::now())
+    }
+
+    pub fn get_at(&mut self, state: &str, now: Instant) -> Option<String> {
+        self.evict_expired(now);
+        self.entries.get(state).map(|(cookie, _)| cookie.clone())
+    }
+
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
 
 /// Shared application state passed to all handlers.
 pub struct AppState {
@@ -22,7 +85,7 @@ pub struct AppState {
     /// Istio Gateway strips Cookie headers on HTTPS→HTTP, so we
     /// capture the cookie from authorize responses and inject it
     /// on oidc-signin callbacks.
-    pub sso_cookies: Mutex<HashMap<String, String>>,
+    pub sso_cookies: Mutex<SsoCookieStore>,
     /// Vaultwarden version detected at runtime (refreshed in the background).
     /// `None` means we could not reach Vaultwarden.
     pub vw_version: Mutex<Option<String>>,
@@ -265,9 +328,26 @@ pub async fn put_user_key(
     let user = auth::authenticate_request(&req, &state.vw_decoding_key, &state.config).await?;
 
     // Verify the user has an existing key
-    if state.db.get_user_key(&user.user_id)?.is_none() {
+    let Some(record) = state.db.get_user_key(&user.user_id)? else {
         return Err(AppError::NotFound(format!(
             "No key found for user {}. Use POST to enroll.",
+            user.user_id
+        )));
+    };
+    let stored_key = state.crypto.unseal_vault_key(&record.encrypted_key)?;
+    if stored_key == body.key {
+        tracing::info!("Key PUT unchanged for user {}", user.user_id);
+        return Ok(HttpResponse::Ok().finish());
+    }
+    if !state.config.allow_key_replacement {
+        tracing::error!(
+            "Key PUT REFUSED for user {}: replacing the stored key is disabled \
+             (ALLOW_KEY_REPLACEMENT=false).",
+            user.user_id
+        );
+        return Err(AppError::Conflict(format!(
+            "Account already has a different key; replacing it requires \
+             ALLOW_KEY_REPLACEMENT=true (user {})",
             user.user_id
         )));
     }
@@ -275,7 +355,10 @@ pub async fn put_user_key(
     let encrypted = state.crypto.seal_vault_key(&body.key)?;
     state.db.update_user_key(&user.user_id, &encrypted)?;
 
-    tracing::info!("Key updated for user {}", user.user_id);
+    tracing::warn!(
+        "Key updated (REPLACEMENT allowed by ALLOW_KEY_REPLACEMENT) for user {}",
+        user.user_id
+    );
 
     Ok(HttpResponse::Ok().finish())
 }
@@ -287,12 +370,26 @@ pub async fn delete_user_key(
 ) -> AppResult<HttpResponse> {
     let user = auth::authenticate_request(&req, &state.vw_decoding_key, &state.config).await?;
 
+    if !state.config.allow_key_replacement {
+        tracing::error!(
+            "Key DELETE REFUSED for user {}: deleting the stored key is disabled \
+             (ALLOW_KEY_REPLACEMENT=false).",
+            user.user_id
+        );
+        return Err(AppError::Conflict(
+            "Deleting the stored vault key requires ALLOW_KEY_REPLACEMENT=true".to_string(),
+        ));
+    }
+
     let deleted = state.db.delete_user_key(&user.user_id)?;
     if !deleted {
         return Err(AppError::NotFound(format!("No key found for user {}", user.user_id)));
     }
 
-    tracing::info!("Key deleted for user {}", user.user_id);
+    tracing::warn!(
+        "Key deleted (REPLACEMENT allowed by ALLOW_KEY_REPLACEMENT) for user {}",
+        user.user_id
+    );
 
     Ok(HttpResponse::Ok().finish())
 }
@@ -322,4 +419,20 @@ mod tests {
         assert!(!account_key_replacement_conflict(true, true));
         assert!(!account_key_replacement_conflict(false, true));
     }
+
+    #[test]
+    fn sso_cookie_store_expires_and_evicts_by_size() {
+        let t0 = Instant::now();
+        let mut store = SsoCookieStore::new();
+        store.insert_at("s1".into(), "c1".into(), t0);
+        assert_eq!(store.get_at("s1", t0 + Duration::from_secs(1)).as_deref(), Some("c1"));
+        // Past the TTL the entry is gone instead of living forever.
+        assert!(store.get_at("s1", t0 + SSO_COOKIE_TTL + Duration::from_secs(1)).is_none());
+        // Bound: inserting more than the cap never grows past the cap.
+        for i in 0..(SSO_COOKIE_MAX_ENTRIES + 5) {
+            store.insert_at(format!("k{i}"), "c".into(), t0 + Duration::from_millis(i as u64));
+        }
+        assert!(store.len() <= SSO_COOKIE_MAX_ENTRIES);
+    }
+
 }

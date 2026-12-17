@@ -18,6 +18,7 @@ copy. This page explains what each one decides.
 | `AUTO_SSO_ENABLED` | Send the web vault entry point straight into `/#/sso?identifier=…`; with `SSO_ONLY=true` the Vaultwarden login screen never appears | `false` |
 | `AUTO_SSO_IDENTIFIER` | Identifier used by that redirect | `vaultwarden` |
 | `SSO_EMAIL_HINT` | Tell the page which account it is logging in, so the client reuses the "remember this device" token it already holds. See [SSO_REMEMBER_DEVICE.md](./SSO_REMEMBER_DEVICE.md) | `true` |
+| `MAX_REQUEST_BODY_BYTES` | Hard cap on a buffered request body in bytes. Token and key-enrollment endpoints are capped at 1 MiB separately; requests over the cap get `413`. Raise it if you upload larger attachments to Vaultwarden. | `16777216` (16 MiB) |
 | `VW_DATABASE_URL` | Vaultwarden's database (`sqlite:` path or `postgres://`), read only for the remember hint. Falls back to `PROVISIONING_CONFIG.databaseUrl` | *(empty)* |
 | `PROVISIONING_CONFIG` | JSON: IdP group → organisation / collection mapping. See [AUTO_SSO_AND_GROUP_PROVISIONING.md](./AUTO_SSO_AND_GROUP_PROVISIONING.md) | *(empty — disabled)* |
 | `DOMAIN` | Public URL, used by the auto-SSO cookie and by `/version` | *(empty)* |

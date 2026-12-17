@@ -37,6 +37,8 @@
 //! to the form instead of looping.
 
 use actix_web::http::Method;
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use sha2::{Digest, Sha256};
 
 /// Set when a token exchange succeeded. Its only job is to stop auto-SSO from
 /// hijacking `/` on every reload of an authenticated session.
@@ -309,6 +311,22 @@ pub fn bootstrap_snippet(identifier: &str, auto_redirect: bool, hint_path: Optio
     )
 }
 
+/// CSP source expression for the inline bootstrap script: `'sha256-…'`.
+///
+/// The proxy keeps Vaultwarden's strict Content-Security-Policy and adds this
+/// hash to `script-src` only when it injects the bootstrap; without the hash
+/// the inline script would be blocked (and without the CSP the web vault loses
+/// its main XSS mitigation). Browsers hash the exact text content of the
+/// script element, so the same snippet builder is used here.
+pub fn bootstrap_script_hash(identifier: &str, auto_redirect: bool, hint_path: Option<&str>) -> String {
+    let snippet = bootstrap_snippet(identifier, auto_redirect, hint_path);
+    let start = snippet.find('>').map(|i| i + 1).unwrap_or(0);
+    let end = snippet.rfind("</script>").unwrap_or(snippet.len());
+    let content = &snippet[start..end];
+    let digest = Sha256::digest(content.as_bytes());
+    format!("'sha256-{}'", B64.encode(digest))
+}
+
 /// Append the bootstrap to an HTML document. Returns `None` when there is
 /// nothing to do (already injected, or not a document we can place it in).
 pub fn inject_bootstrap(
@@ -484,4 +502,17 @@ mod tests {
         assert!(s.contains("identifier="));
         assert!(s.contains("data-redirect"));
     }
+
+    #[test]
+    fn the_csp_hash_names_the_exact_inline_script_content() {
+        let snippet = bootstrap_snippet("lag0", true, Some("/vwml/remember-hint"));
+        let start = snippet.find('>').unwrap() + 1;
+        let end = snippet.rfind("</script>").unwrap();
+        let digest = Sha256::digest(snippet[start..end].as_bytes());
+        let expected = format!("'sha256-{}'", B64.encode(digest));
+        let actual = bootstrap_script_hash("lag0", true, Some("/vwml/remember-hint"));
+        assert_eq!(actual, expected);
+        assert!(actual.starts_with("'sha256-") && actual.ends_with("'"));
+    }
+
 }

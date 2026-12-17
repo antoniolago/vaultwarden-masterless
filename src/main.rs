@@ -141,7 +141,7 @@ async fn main() -> anyhow::Result<()> {
         config: config.clone(),
         vw_decoding_key,
         http_client,
-        sso_cookies: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+        sso_cookies: tokio::sync::Mutex::new(crate::api::SsoCookieStore::new()),
         vw_version: tokio::sync::Mutex::new(None),
         provisioning: provisioner,
         vw_db,

@@ -57,6 +57,9 @@ pub struct Config {
     pub vw_database_url: Option<String>,
     /// Group-driven organisation/collection provisioning (JSON config).
     pub provisioning: Option<crate::provisioning::ProvisioningConfig>,
+    /// Hard cap on a buffered request body in bytes (default 16 MiB). Token and
+    /// key-enrollment endpoints are capped at 1 MiB separately.
+    pub max_request_body_bytes: usize,
 }
 
 impl Config {
@@ -125,6 +128,11 @@ impl Config {
                 // simply answers 404 without it.
                 Err(_) => true,
             },
+            max_request_body_bytes: env::var("MAX_REQUEST_BODY_BYTES")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(16 * 1024 * 1024),
             provisioning: match env::var("PROVISIONING_CONFIG") {
                 Ok(raw) if !raw.trim().is_empty() => Some(
                     serde_json::from_str(&raw)

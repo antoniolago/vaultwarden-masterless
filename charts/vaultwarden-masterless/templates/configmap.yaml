@@ -30,6 +30,7 @@ data:
   AUTO_SSO_ENABLED: {{ .Values.config.autoSsoEnabled | default "false" | quote }}
   AUTO_SSO_IDENTIFIER: {{ .Values.config.autoSsoIdentifier | default "vaultwarden" | quote }}
   SSO_EMAIL_HINT: {{ .Values.config.ssoEmailHint | default "true" | quote }}
+  MAX_REQUEST_BODY_BYTES: {{ .Values.config.maxRequestBodyBytes | default "16777216" | quote }}
   {{- if .Values.config.provisioningConfig }}
   PROVISIONING_CONFIG: {{ .Values.config.provisioningConfig | quote }}
   {{- end }}

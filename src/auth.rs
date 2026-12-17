@@ -15,14 +15,24 @@ struct VaultwardenClaims {
     sub: String,
     /// Email
     email: Option<String>,
-    /// Authentication method
-    amr: Option<Vec<String>>,
-    /// Scope
-    scope: Option<Vec<String>>,
+    /// Authentication method — required: Vaultwarden's LoginJwtClaims always
+    /// carries it, and a token without `amr` is not an access token we trust.
+    amr: Vec<String>,
+    /// Scope — required; the Key Connector API needs the `api` scope.
+    scope: Vec<String>,
+    /// Client that obtained the token (web, cli, desktop, …).
+    client_id: String,
+    /// Device UUID the token was issued to.
+    device: String,
+    /// Not before — validated (future nbf is rejected).
+    nbf: u64,
     /// Expiration
     exp: u64,
     /// Issuer
     iss: Option<String>,
+    /// Vaultwarden's login tokens do not carry an audience; a token that does
+    /// is not the access token this endpoint expects.
+    aud: Option<serde_json::Value>,
 }
 
 /// Validates the Bearer token from the request against Vaultwarden's RSA public key.
@@ -43,34 +53,50 @@ pub fn extract_authenticated_user(
         .ok_or_else(|| AppError::AuthError("Invalid Authorization header format".to_string()))?;
 
     let mut validation = Validation::new(Algorithm::RS256);
-    let issuer = vw_url.trim_end_matches('/').to_string();
-    let mut issuers: Vec<String> = vec![issuer.clone(), format!("{issuer}|login")];
-    // Also accept tokens issued with VW's DOMAIN (proxy URL) as issuer
-    if let Some(domain) = domain {
-        let d = domain.trim_end_matches('/').to_string();
-        if d != issuer {
-            issuers.push(d.clone());
-            issuers.push(format!("{d}|login"));
-        }
-    }
+    // Vaultwarden issues its access tokens with the external DOMAIN as issuer
+    // (`<domain>|login`). Accept the canonical DOMAIN when configured; only fall
+    // back to the upstream URL when no public domain is known (dev/tests). Never
+    // accept the internal service URL alongside a real DOMAIN.
+    let issuer = match domain.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(d) => d.trim_end_matches('/').to_string(),
+        None => vw_url.trim_end_matches('/').to_string(),
+    };
+    let issuers: Vec<String> = vec![issuer.clone(), format!("{issuer}|login")];
     let issuer_refs: Vec<&str> = issuers.iter().map(|s| s.as_str()).collect();
     validation.set_issuer(&issuer_refs);
-    validation.set_audience(&["authenticated"]);
-    validation.validate_aud = false; // Vaultwarden tokens may not have aud
+    // Audience is rejected explicitly below (Vaultwarden login tokens have none).
+    validation.validate_aud = false;
+    validation.validate_nbf = true;
 
     let token_data = decode::<VaultwardenClaims>(token, vw_decoding_key, &validation)
         .map_err(|e| AppError::AuthError(format!("JWT validation failed: {e}")))?;
 
     let claims = token_data.claims;
 
-    // Verify this is an SSO or application auth
-    if let Some(ref amr) = claims.amr {
-        let valid_methods = ["Application", "external", "sso"];
-        if !amr.iter().any(|m| valid_methods.contains(&m.as_str())) {
-            return Err(AppError::AuthError(format!(
-                "Invalid auth method: {amr:?}. Requires SSO/external authentication."
-            )));
-        }
+    if claims.aud.is_some() {
+        return Err(AppError::AuthError(
+            "Unexpected audience claim on Vaultwarden access token".to_string(),
+        ));
+    }
+
+    let valid_methods = ["Application", "external", "sso"];
+    if claims.amr.is_empty() || !claims.amr.iter().any(|m| valid_methods.contains(&m.as_str())) {
+        return Err(AppError::AuthError(format!(
+            "Invalid auth method: {:?}. Requires SSO/external authentication.",
+            claims.amr
+        )));
+    }
+
+    if !claims.scope.iter().any(|s| s == "api") {
+        return Err(AppError::AuthError(
+            "Token lacks the api scope".to_string(),
+        ));
+    }
+
+    if claims.client_id.trim().is_empty() || claims.device.trim().is_empty() {
+        return Err(AppError::AuthError(
+            "Token is missing client_id/device claims".to_string(),
+        ));
     }
 
     let user_id = Uuid::parse_str(&claims.sub)
@@ -113,8 +139,27 @@ mod tests {
         sub: String,
         email: String,
         amr: Vec<String>,
+        scope: Vec<String>,
+        client_id: String,
+        device: String,
+        nbf: u64,
         exp: u64,
         iss: String,
+    }
+
+    fn valid_claims(user_id: &str, iss: &str) -> TestClaims {
+        let now = chrono::Utc::now().timestamp();
+        TestClaims {
+            sub: user_id.to_string(),
+            email: "test@example.com".to_string(),
+            amr: vec!["Application".to_string()],
+            scope: vec!["api".to_string(), "offline_access".to_string()],
+            client_id: "web".to_string(),
+            device: Uuid::new_v4().to_string(),
+            nbf: now as u64,
+            exp: (now + 3600) as u64,
+            iss: iss.to_string(),
+        }
     }
 
     fn generate_test_keys() -> (EncodingKey, DecodingKey) {
@@ -140,13 +185,7 @@ mod tests {
     fn test_valid_jwt_extraction() {
         let (enc_key, dec_key) = generate_test_keys();
         let user_id = Uuid::new_v4();
-        let claims = TestClaims {
-            sub: user_id.to_string(),
-            email: "test@example.com".to_string(),
-            amr: vec!["Application".to_string()],
-            exp: (chrono::Utc::now().timestamp() + 3600) as u64,
-            iss: "https://vw.example.com|login".to_string(),
-        };
+        let claims = valid_claims(&user_id.to_string(), "https://vw.example.com|login");
         let token = make_token(&enc_key, &claims);
 
         let req = actix_web::test::TestRequest::default()
@@ -171,13 +210,8 @@ mod tests {
     #[test]
     fn test_expired_token() {
         let (enc_key, dec_key) = generate_test_keys();
-        let claims = TestClaims {
-            sub: Uuid::new_v4().to_string(),
-            email: "test@example.com".to_string(),
-            amr: vec!["Application".to_string()],
-            exp: 1000, // long expired
-            iss: "https://vw.example.com|login".to_string(),
-        };
+        let mut claims = valid_claims(&Uuid::new_v4().to_string(), "https://vw.example.com|login");
+        claims.exp = 1000; // long expired
         let token = make_token(&enc_key, &claims);
 
         let req = actix_web::test::TestRequest::default()
@@ -187,4 +221,58 @@ mod tests {
         let result = extract_authenticated_user(&req, &dec_key, "https://vw.example.com", None);
         assert!(matches!(result, Err(AppError::AuthError(_))));
     }
+
+    fn auth_with_claims(
+        claims: &TestClaims,
+        domain: Option<&str>,
+    ) -> Result<AuthenticatedUser, AppError> {
+        let (enc, dec) = {
+            let mut rng = rand::thread_rng();
+            let priv_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+            let pub_key = RsaPublicKey::from(&priv_key);
+            let priv_pem = priv_key.to_pkcs8_pem(LineEnding::LF).unwrap().to_string();
+            let pub_pem = pub_key.to_public_key_pem(LineEnding::LF).unwrap();
+            (
+                EncodingKey::from_rsa_pem(priv_pem.as_bytes()).unwrap(),
+                DecodingKey::from_rsa_pem(pub_pem.as_bytes()).unwrap(),
+            )
+        };
+        let token = make_token(&enc, claims);
+        let req = actix_web::test::TestRequest::default()
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .to_http_request();
+        extract_authenticated_user(&req, &dec, "http://masterless-vaultwarden:80", domain)
+    }
+
+    #[test]
+    fn rejects_tokens_without_required_access_claims() {
+        let uid = Uuid::new_v4().to_string();
+        let base = valid_claims(&uid, "https://vw.example.com|login");
+
+        let mut no_amr = base;
+        no_amr.amr = vec![];
+        assert!(auth_with_claims(&no_amr, Some("https://vw.example.com")).is_err());
+
+        let mut no_scope = valid_claims(&uid, "https://vw.example.com|login");
+        no_scope.scope = vec!["offline_access".to_string()];
+        assert!(auth_with_claims(&no_scope, Some("https://vw.example.com")).is_err());
+
+        let mut no_device = valid_claims(&uid, "https://vw.example.com|login");
+        no_device.device = String::new();
+        assert!(auth_with_claims(&no_device, Some("https://vw.example.com")).is_err());
+
+        let mut future_nbf = valid_claims(&uid, "https://vw.example.com|login");
+        future_nbf.nbf = (chrono::Utc::now().timestamp() + 3600) as u64;
+        assert!(auth_with_claims(&future_nbf, Some("https://vw.example.com")).is_err());
+    }
+
+    #[test]
+    fn rejects_the_internal_issuer_when_a_public_domain_is_configured() {
+        let uid = Uuid::new_v4().to_string();
+        let internal = valid_claims(&uid, "http://masterless-vaultwarden:80|login");
+        assert!(auth_with_claims(&internal, Some("https://cofre.example.com")).is_err());
+        let public = valid_claims(&uid, "https://cofre.example.com|login");
+        assert!(auth_with_claims(&public, Some("https://cofre.example.com")).is_ok());
+    }
+
 }
