@@ -36,6 +36,9 @@ config:
   port: "8484"
   # Log level: trace, debug, info, warn, error
   logLevel: "info"
+  # Hard cap on a buffered request body (bytes). Token/key endpoints are
+  # capped at 1 MiB separately.
+  maxRequestBodyBytes: "16777216"
   # SQLite database path inside the container
   databasePath: "/data/masterless.sqlite"
   # Hours between automatic wrapping-secret rotations (0 = disabled)

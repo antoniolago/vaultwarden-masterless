@@ -1,6 +1,7 @@
 use actix_web::cookie::{time as cookie_time, Cookie, SameSite};
 use actix_web::{web, HttpRequest, HttpResponse};
 use base64::Engine as _;
+use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -20,6 +21,76 @@ fn is_websocket_upgrade(req: &HttpRequest) -> bool {
         .unwrap_or("");
     upgrade.eq_ignore_ascii_case("websocket")
         && connection.to_lowercase().contains("upgrade")
+}
+
+/// Token and key-enrollment payloads are small; cap them tighter so a huge
+/// body on those routes is refused early. Every other request is capped by
+/// `MAX_REQUEST_BODY_BYTES` (16 MiB default), which removes the unbounded
+/// buffering that could OOM the proxy pod.
+const MAX_INSPECTED_BODY_BYTES: usize = 1024 * 1024;
+
+fn needs_buffered_request_body(path_lower: &str) -> bool {
+    matches!(
+        path_lower,
+        "/identity/connect/token" | "/api/accounts/set-key-connector-key" | "/api/accounts/key"
+    )
+}
+
+fn request_body_limit(path_lower: &str, configured: usize) -> usize {
+    if needs_buffered_request_body(path_lower) {
+        MAX_INSPECTED_BODY_BYTES.min(configured)
+    } else {
+        configured
+    }
+}
+
+enum BodyReadError {
+    TooLarge,
+    Io(actix_web::error::PayloadError),
+}
+
+async fn read_limited_body(mut payload: web::Payload, limit: usize) -> Result<web::Bytes, BodyReadError> {
+    let mut data: Vec<u8> = Vec::new();
+    while let Some(chunk) = payload.next().await {
+        let chunk = chunk.map_err(BodyReadError::Io)?;
+        if data.len().saturating_add(chunk.len()) > limit {
+            return Err(BodyReadError::TooLarge);
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(web::Bytes::from(data))
+}
+
+/// Keep a Vaultwarden Content-Security-Policy intact and let the injected
+/// bootstrap run by appending its `'sha256-…'` hash to `script-src`.
+pub(crate) fn csp_with_script_hash(csp: &str, hash: &str) -> String {
+    let mut found = false;
+    let mut out: Vec<String> = Vec::new();
+    for part in csp.split(';') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut pieces = trimmed.splitn(2, char::is_whitespace);
+        let name = pieces.next().unwrap_or("");
+        if name.eq_ignore_ascii_case("script-src") {
+            found = true;
+            let rest = pieces.next().unwrap_or("").trim();
+            if rest.split_whitespace().any(|tok| tok == hash) {
+                out.push(trimmed.to_string());
+            } else if rest.is_empty() {
+                out.push(format!("script-src {hash}"));
+            } else {
+                out.push(format!("script-src {rest} {hash}"));
+            }
+        } else {
+            out.push(trimmed.to_string());
+        }
+    }
+    if !found {
+        out.push(format!("script-src 'self' {hash}"));
+    }
+    out.join("; ")
 }
 
 // Reverse proxy that sits between clients and Vaultwarden.
@@ -43,16 +114,30 @@ pub async fn proxy_handler(
         return handle_websocket_proxy(req, body, vw_url, &path).await;
     }
 
-    // Consume body as bytes for HTTP processing
-    let body = match body.to_bytes().await {
+    let path_lower = req.uri().path().to_lowercase();
+    // Buffered bodies have a hard cap; without it a single large request could
+    // exhaust the proxy's memory limit.
+    let limit = request_body_limit(
+        &path_lower,
+        state.config.max_request_body_bytes,
+    );
+    let body = match read_limited_body(body, limit).await {
         Ok(b) => b,
-        Err(e) => {
+        Err(BodyReadError::TooLarge) => {
+            tracing::warn!(
+                "Request body refused: exceeds {} bytes (limit for this route)",
+                limit
+            );
+            return HttpResponse::PayloadTooLarge().json(serde_json::json!({
+                "error": "payload_too_large",
+                "error_description": "Request body exceeds the proxy limit"
+            }));
+        }
+        Err(BodyReadError::Io(e)) => {
             tracing::error!("Proxy body read error: {e}");
             return HttpResponse::BadRequest().finish();
         }
     };
-
-    let path_lower = req.uri().path().to_lowercase();
     // Automatic SSO entry. The web vault's own `/#/sso?identifier=` route
     // submits the SSO form itself, and the same route is where the desktop app
     // and the browser extension hand their PKCE flow over to the server. The
@@ -206,7 +291,7 @@ pub async fn proxy_handler(
                 for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
                     if k == "state" {
                         let sso_state: String = v.into_owned();
-                        let map = state.sso_cookies.lock().await;
+                        let mut map = state.sso_cookies.lock().await;
                         if let Some(cookie_val) = map.get(&sso_state) {
                             upstream_req = upstream_req.header("Cookie",
                                 format!("VW_SSO_BINDING={cookie_val}"));
@@ -221,6 +306,13 @@ pub async fn proxy_handler(
 
     for (key, value) in req.headers() {
         if injected_cookie && key.as_str().eq_ignore_ascii_case("cookie") {
+            continue;
+        }
+        // reqwest sets these itself for the buffered/streamed body; forwarding
+        // them can create conflicting framing between proxy and Vaultwarden.
+        if key.as_str().eq_ignore_ascii_case("content-length")
+            || key.as_str().eq_ignore_ascii_case("transfer-encoding")
+        {
             continue;
         }
         if let Ok(v) = value.to_str() {
@@ -244,9 +336,10 @@ pub async fn proxy_handler(
         .unwrap_or(false);
     upstream_req = upstream_req.header("X-Forwarded-Proto", if is_https { "https" } else { "http" });
 
-    // Forward body
+    // Forward the (bounded) body. `web::Bytes` converts to the reqwest body
+    // without another full copy.
     if !body.is_empty() {
-        upstream_req = upstream_req.body(body.to_vec());
+        upstream_req = upstream_req.body(body.clone());
     }
 
     // Send upstream
@@ -385,20 +478,45 @@ pub async fn proxy_handler(
     // Build the client response
     let mut response = actix_web::HttpResponseBuilder::new(actix_web::http::StatusCode::from_u16(status.as_u16()).unwrap_or(actix_web::http::StatusCode::OK));
 
+    // The CSP is kept from Vaultwarden; when the bootstrap is injected its
+    // script hash is added to `script-src` so the inline snippet is allowed
+    // without dropping the rest of the policy.
+    let injectable_html = autologin_inject
+        && status.is_success()
+        && resp_headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("text/html");
+    let script_hash = injectable_html.then(|| {
+        autologin::bootstrap_script_hash(
+            &state.config.auto_sso_identifier,
+            autologin_auto_redirect,
+            state.config.sso_email_hint.then_some(crate::remember_hint::PATH),
+        )
+    });
+
     for (key, value) in resp_headers.iter() {
         // Skip transfer-encoding/content-length since we may have changed the body
         let k = key.as_str().to_lowercase();
-        if k == "transfer-encoding" || k == "content-length" || k == "content-security-policy" {
+        if k == "transfer-encoding" || k == "content-length" {
             continue;
         }
         if let Ok(v) = value.to_str() {
-            // Use append_header for Set-Cookie to preserve multiple cookies
-            // (e.g. VW admin panel login sends several Set-Cookie headers).
-            // For all other headers, use insert_header (replace) to avoid
-            // duplicate single-value headers confusing clients.
-            if k == "set-cookie" {
+            if k == "content-security-policy" {
+                if let Some(ref hash) = script_hash {
+                    response.append_header((key.as_str(), csp_with_script_hash(v, hash)));
+                } else {
+                    response.append_header((key.as_str(), v));
+                }
+            } else if k == "set-cookie" {
+                // Use append_header for Set-Cookie to preserve multiple cookies
+                // (e.g. VW admin panel login sends several Set-Cookie headers).
                 response.append_header((key.as_str(), v));
             } else {
+                // For all other headers, use insert_header (replace) to avoid
+                // duplicate single-value headers confusing clients.
                 response.insert_header((key.as_str(), v));
             }
         }
@@ -407,36 +525,29 @@ pub async fn proxy_handler(
     // Inject the auto-SSO bootstrap into the web vault document. Done after the
     // header copy so `content-type` is already known, and only for the entry
     // document — every other response leaves `final_body` untouched.
-    if autologin_inject && status.is_success() {
-        let content_type = resp_headers
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if content_type.contains("text/html") {
-            if let Some(injected) = autologin::inject_bootstrap(
-                &String::from_utf8_lossy(&final_body),
-                &state.config.auto_sso_identifier,
-                autologin_auto_redirect,
-                state
-                    .config
-                    .sso_email_hint
-                    .then_some(crate::remember_hint::PATH),
-            ) {
-                final_body = injected.into_bytes();
-                // The document differs per request (the decision travels in it).
-                response.insert_header(("Cache-Control", "no-store"));
-                if autologin_auto_redirect {
-                    let mut attempt = Cookie::build(autologin::ATTEMPT_COOKIE, "1")
-                        .path("/")
-                        .http_only(true)
-                        .same_site(SameSite::Lax)
-                        .max_age(cookie_time::Duration::seconds(600));
-                    if is_https {
-                        attempt = attempt.secure(true);
-                    }
-                    response.cookie(attempt.finish());
+    if injectable_html {
+        if let Some(injected) = autologin::inject_bootstrap(
+            &String::from_utf8_lossy(&final_body),
+            &state.config.auto_sso_identifier,
+            autologin_auto_redirect,
+            state
+                .config
+                .sso_email_hint
+                .then_some(crate::remember_hint::PATH),
+        ) {
+            final_body = injected.into_bytes();
+            // The document differs per request (the decision travels in it).
+            response.insert_header(("Cache-Control", "no-store"));
+            if autologin_auto_redirect {
+                let mut attempt = Cookie::build(autologin::ATTEMPT_COOKIE, "1")
+                    .path("/")
+                    .http_only(true)
+                    .same_site(SameSite::Lax)
+                    .max_age(cookie_time::Duration::seconds(600));
+                if is_https {
+                    attempt = attempt.secure(true);
                 }
+                response.cookie(attempt.finish());
             }
         }
     }
@@ -1655,4 +1766,19 @@ mod tests {
         assert_eq!(orgs[0]["id"], "real-org-1", "Should be the original org, not synthetic");
         assert_eq!(orgs[0]["keyConnectorEnabled"], true, "Existing org should be patched");
     }
+
+    #[test]
+    fn csp_hash_is_appended_and_policy_is_otherwise_untouched() {
+        let csp = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'";
+        let out = csp_with_script_hash(csp, "'sha256-abc'");
+        assert!(out.starts_with("default-src 'none'; "));
+        assert!(out.contains("script-src 'self' 'wasm-unsafe-eval' 'sha256-abc'"));
+        assert!(out.ends_with("style-src 'self' 'unsafe-inline'"));
+        // No script-src directive: add one without losing default-src.
+        let added = csp_with_script_hash("default-src 'none'", "'sha256-abc'");
+        assert_eq!(added, "default-src 'none'; script-src 'self' 'sha256-abc'");
+        // Idempotent.
+        assert_eq!(csp_with_script_hash(&out, "'sha256-abc'"), out);
+    }
+
 }

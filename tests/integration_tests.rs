@@ -20,6 +20,10 @@ struct TestClaims {
     sub: String,
     email: String,
     amr: Vec<String>,
+    scope: Vec<String>,
+    client_id: String,
+    device: String,
+    nbf: u64,
     exp: u64,
     iss: String,
 }
@@ -41,11 +45,16 @@ fn test_keys() -> (String, String, EncodingKey, jsonwebtoken::DecodingKey) {
 
 /// Helper: create a signed JWT for a given user
 fn make_jwt(enc_key: &EncodingKey, user_id: &Uuid, email: &str) -> String {
+    let now = chrono::Utc::now().timestamp();
     let claims = TestClaims {
         sub: user_id.to_string(),
         email: email.to_string(),
         amr: vec!["Application".to_string()],
-        exp: (chrono::Utc::now().timestamp() + 3600) as u64,
+        scope: vec!["api".to_string(), "offline_access".to_string()],
+        client_id: "web".to_string(),
+        device: Uuid::new_v4().to_string(),
+        nbf: now as u64,
+        exp: (now + 3600) as u64,
         iss: "https://vw.test.local|login".to_string(),
     };
     encode(&Header::new(Algorithm::RS256), &claims, enc_key).unwrap()
@@ -57,7 +66,29 @@ fn build_app_state(
     app_private_pem: &str,
     app_public_pem: &str,
 ) -> web::Data<AppState> {
-    build_app_state_for_vw("https://vw.test.local", vw_dec_key, app_private_pem, app_public_pem)
+    build_app_state_with_replacement(
+        "https://vw.test.local",
+        vw_dec_key,
+        app_private_pem,
+        app_public_pem,
+        false,
+    )
+}
+
+fn build_app_state_with_replacement(
+    vaultwarden_url: &str,
+    vw_dec_key: jsonwebtoken::DecodingKey,
+    app_private_pem: &str,
+    app_public_pem: &str,
+    allow_key_replacement: bool,
+) -> web::Data<AppState> {
+    build_app_state_for_vw_with_replacement(
+        vaultwarden_url,
+        vw_dec_key,
+        app_private_pem,
+        app_public_pem,
+        allow_key_replacement,
+    )
 }
 
 /// Same state, but pointing the proxy at a specific upstream — used by the tests
@@ -67,6 +98,22 @@ fn build_app_state_for_vw(
     vw_dec_key: jsonwebtoken::DecodingKey,
     app_private_pem: &str,
     app_public_pem: &str,
+) -> web::Data<AppState> {
+    build_app_state_for_vw_with_replacement(
+        vaultwarden_url,
+        vw_dec_key,
+        app_private_pem,
+        app_public_pem,
+        false,
+    )
+}
+
+fn build_app_state_for_vw_with_replacement(
+    vaultwarden_url: &str,
+    vw_dec_key: jsonwebtoken::DecodingKey,
+    app_private_pem: &str,
+    app_public_pem: &str,
+    allow_key_replacement: bool,
 ) -> web::Data<AppState> {
     let db = Database::open(":memory:").unwrap();
     let crypto = VaultKeyManager::new(app_private_pem, app_public_pem).unwrap();
@@ -95,12 +142,13 @@ fn build_app_state_for_vw(
         compat_clients: r#"{"web":"2024.x - 2026.x","desktop":"2024.x - 2026.x","browser_extension":"2024.x - 2026.x","mobile":"untested"}"#.to_string(),
         compat_last_tested: "2026-09-18".to_string(),
         compat_status_url: "https://git.lag0.com.br/antoniolago/vaultwarden-masterless/blob/main/COMPATIBILITY.md".to_string(),
-        allow_key_replacement: false,
+        allow_key_replacement,
         auto_sso_enabled: false,
         auto_sso_identifier: "vaultwarden".to_string(),
         sso_email_hint: true,
         vw_database_url: None,
         provisioning: None,
+        max_request_body_bytes: 16 * 1024 * 1024,
     };
 
     web::Data::new(AppState {
@@ -109,7 +157,7 @@ fn build_app_state_for_vw(
         config: Arc::new(config),
         vw_decoding_key: vw_dec_key,
         http_client: reqwest::Client::new(),
-        sso_cookies: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+        sso_cookies: tokio::sync::Mutex::new(vaultwarden_masterless::api::SsoCookieStore::new()),
         vw_version: tokio::sync::Mutex::new(None),
         provisioning: None,
         vw_db: None,
@@ -312,9 +360,10 @@ async fn test_duplicate_enrollment_is_idempotent() {
 }
 
 #[actix_web::test]
-async fn test_put_updates_key() {
+async fn test_put_replacement_refused_unless_allowed() {
     let (_, _, vw_enc, vw_dec) = test_keys();
     let (app_priv, app_pub, _, _) = test_keys();
+    // Default configuration: ALLOW_KEY_REPLACEMENT=false.
     let state = build_app_state(vw_dec, &app_priv, &app_pub);
 
     let app = test::init_service(
@@ -333,9 +382,63 @@ async fn test_put_updates_key() {
         .insert_header(("Authorization", format!("Bearer {token}")))
         .set_json(serde_json::json!({ "Key": &key_v1 }))
         .to_request();
-    test::call_service(&app, req).await;
+    assert_eq!(test::call_service(&app, req).await.status(), 200);
 
-    // Update
+    // Replacing with a different key is refused while the flag is off.
+    let req = test::TestRequest::put()
+        .uri("/user-keys")
+        .insert_header(("Authorization", format!("Bearer {token}")))
+        .set_json(serde_json::json!({ "Key": &key_v2 }))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 409, "PUT with a different key must be refused");
+
+    // Re-sending the same key is idempotent and allowed.
+    let req = test::TestRequest::put()
+        .uri("/user-keys")
+        .insert_header(("Authorization", format!("Bearer {token}")))
+        .set_json(serde_json::json!({ "Key": &key_v1 }))
+        .to_request();
+    assert_eq!(test::call_service(&app, req).await.status(), 200);
+
+    // Verify the stored key is still v1.
+    let req = test::TestRequest::get()
+        .uri("/user-keys")
+        .insert_header(("Authorization", format!("Bearer {token}")))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(body["Key"], key_v1);
+}
+
+#[actix_web::test]
+async fn test_put_updates_key_when_replacement_is_allowed() {
+    let (_, _, vw_enc, vw_dec) = test_keys();
+    let (app_priv, app_pub, _, _) = test_keys();
+    let state = build_app_state_with_replacement(
+        "https://vw.test.local",
+        vw_dec,
+        &app_priv,
+        &app_pub,
+        true,
+    );
+    let app = test::init_service(
+        App::new().app_data(state.clone()).configure(api::configure_routes),
+    )
+    .await;
+
+    let user_id = Uuid::new_v4();
+    let token = make_jwt(&vw_enc, &user_id, "carol@test.com");
+    let key_v1 = B64.encode(b"carols-key-v1");
+    let key_v2 = B64.encode(b"carols-key-v2-rotated");
+
+    let req = test::TestRequest::post()
+        .uri("/user-keys")
+        .insert_header(("Authorization", format!("Bearer {token}")))
+        .set_json(serde_json::json!({ "Key": &key_v1 }))
+        .to_request();
+    assert_eq!(test::call_service(&app, req).await.status(), 200);
+
     let req = test::TestRequest::put()
         .uri("/user-keys")
         .insert_header(("Authorization", format!("Bearer {token}")))
@@ -344,14 +447,13 @@ async fn test_put_updates_key() {
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), 200);
 
-    // Verify update
     let req = test::TestRequest::get()
         .uri("/user-keys")
         .insert_header(("Authorization", format!("Bearer {token}")))
         .to_request();
     let resp = test::call_service(&app, req).await;
     let body: serde_json::Value = test::read_body_json(resp).await;
-    assert_eq!(body["Key"], key_v2, "Key should be the updated version");
+    assert_eq!(body["Key"], key_v2);
 }
 
 #[actix_web::test]
@@ -378,11 +480,10 @@ async fn test_put_nonexistent_returns_404() {
 }
 
 #[actix_web::test]
-async fn test_delete_key() {
+async fn test_delete_refused_unless_allowed() {
     let (_, _, vw_enc, vw_dec) = test_keys();
     let (app_priv, app_pub, _, _) = test_keys();
     let state = build_app_state(vw_dec, &app_priv, &app_pub);
-
     let app = test::init_service(
         App::new().app_data(state.clone()).configure(api::configure_routes),
     )
@@ -392,51 +493,73 @@ async fn test_delete_key() {
     let token = make_jwt(&vw_enc, &user_id, "eve@test.com");
     let user_key = B64.encode(b"eves-key");
 
-    // Enroll
     let req = test::TestRequest::post()
         .uri("/user-keys")
         .insert_header(("Authorization", format!("Bearer {token}")))
         .set_json(serde_json::json!({ "Key": &user_key }))
         .to_request();
-    test::call_service(&app, req).await;
+    assert_eq!(test::call_service(&app, req).await.status(), 200);
 
-    // Delete
     let req = test::TestRequest::delete()
         .uri("/user-keys")
         .insert_header(("Authorization", format!("Bearer {token}")))
         .to_request();
     let resp = test::call_service(&app, req).await;
-    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.status(), 409, "DELETE must be refused while replacement is disabled");
 
-    // Verify gone
+    // Key is still there
     let req = test::TestRequest::get()
         .uri("/user-keys")
         .insert_header(("Authorization", format!("Bearer {token}")))
         .to_request();
-    let resp = test::call_service(&app, req).await;
-    assert_eq!(resp.status(), 404);
+    assert_eq!(test::call_service(&app, req).await.status(), 200);
 }
 
 #[actix_web::test]
-async fn test_delete_nonexistent_returns_404() {
+async fn test_delete_and_missing_when_allowed() {
     let (_, _, vw_enc, vw_dec) = test_keys();
     let (app_priv, app_pub, _, _) = test_keys();
-    let state = build_app_state(vw_dec, &app_priv, &app_pub);
-
+    let state = build_app_state_with_replacement(
+        "https://vw.test.local",
+        vw_dec,
+        &app_priv,
+        &app_pub,
+        true,
+    );
     let app = test::init_service(
         App::new().app_data(state.clone()).configure(api::configure_routes),
     )
     .await;
 
     let user_id = Uuid::new_v4();
-    let token = make_jwt(&vw_enc, &user_id, "frank@test.com");
+    let token = make_jwt(&vw_enc, &user_id, "eve@test.com");
+    let user_key = B64.encode(b"eves-key");
+
+    // Nonexistent → 404 when deletion is allowed.
+    let req = test::TestRequest::delete()
+        .uri("/user-keys")
+        .insert_header(("Authorization", format!("Bearer {token}")))
+        .to_request();
+    assert_eq!(test::call_service(&app, req).await.status(), 404);
+
+    let req = test::TestRequest::post()
+        .uri("/user-keys")
+        .insert_header(("Authorization", format!("Bearer {token}")))
+        .set_json(serde_json::json!({ "Key": &user_key }))
+        .to_request();
+    assert_eq!(test::call_service(&app, req).await.status(), 200);
 
     let req = test::TestRequest::delete()
         .uri("/user-keys")
         .insert_header(("Authorization", format!("Bearer {token}")))
         .to_request();
-    let resp = test::call_service(&app, req).await;
-    assert_eq!(resp.status(), 404);
+    assert_eq!(test::call_service(&app, req).await.status(), 200);
+
+    let req = test::TestRequest::get()
+        .uri("/user-keys")
+        .insert_header(("Authorization", format!("Bearer {token}")))
+        .to_request();
+    assert_eq!(test::call_service(&app, req).await.status(), 404);
 }
 
 #[actix_web::test]
