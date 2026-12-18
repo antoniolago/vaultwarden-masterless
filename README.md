@@ -5,14 +5,15 @@
 </div>
 
 **[Vaultwarden](https://github.com/dani-garcia/vaultwarden) without a master password.** Users log in through SSO; their vault
-encryption keys live server-side, so there is no master password, only your SSO (and MFA, which is more important without a master password than ever).
+encryption keys live server-side, so there is no master password, only your SSO and optionally MFA (the proxy also fixes the remember device issue).
 
 > [!WARNING]
 > **Experimental — evaluation and test instances only.** The server holds the
-> keys: lose its data volume and RSA keys and the vault is unrecoverable, the opposite is true, whoever got access to the vw data and keys can decrypt any secret in the vault.
+> keys: lose its data volume and RSA keys and the vault is unrecoverable, the opposite is also true, whoever got access to the vw data and keys can decrypt any secret in the vault.
 > Both sides of the patched API are owned by others (Vaultwarden releases, Bitwarden
 > clients), so pin versions and check `/version`.
 > Read [docs/EXPERIMENTAL.md](./docs/EXPERIMENTAL.md) before anything else.
+> Use MFA!
 
 ![MFA flow: enable Authenticator-app 2FA via email code, log in with TOTP and "remember this device", create a credential, F5 skips the second factor, read the credential back](./docs/assets/mfa-login.gif)
 
