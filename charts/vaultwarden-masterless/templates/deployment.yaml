@@ -92,10 +92,24 @@ spec:
         - name: rsa
           secret:
             secretName: {{ include "vaultwarden-masterless.rsaSecretName" . }}
+            # Allowlist: even if the Secret still contains Vaultwarden's
+            # signing private key (legacy layout), the proxy pod never mounts it.
+            items:
+              - key: rsa_private.pem
+                path: rsa_private.pem
+              - key: rsa_public.pem
+                path: rsa_public.pem
+              {{- if .Values.vaultwarden.enabled }}
+              - key: vw_rsa_key.pub.pem
+                path: vw_rsa_key.pub.pem
+              {{- end }}
         {{- if not .Values.vaultwarden.enabled }}
         - name: vw-rsa
           secret:
             secretName: {{ include "vaultwarden-masterless.vwRsaSecretName" . }}
+            items:
+              - key: rsa_key.pub.pem
+                path: rsa_key.pub.pem
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

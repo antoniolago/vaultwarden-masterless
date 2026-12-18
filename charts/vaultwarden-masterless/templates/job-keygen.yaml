@@ -39,13 +39,16 @@ spec:
               openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out "$TMPDIR/rsa_private.pem" 2>/dev/null
               openssl pkey -in "$TMPDIR/rsa_private.pem" -pubout -out "$TMPDIR/rsa_public.pem" 2>/dev/null
 
+              # The proxy secret carries only the proxy keypair; when the bundled
+              # Vaultwarden is enabled it also carries Vaultwarden's PUBLIC key
+              # (the proxy verifies JWTs and never needs the signing private key).
               FROM_FILE_ARGS="--from-file=rsa_private.pem=$TMPDIR/rsa_private.pem --from-file=rsa_public.pem=$TMPDIR/rsa_public.pem"
 
               {{- if .Values.vaultwarden.enabled }}
               echo "Generating 2048-bit RSA key pair for Vaultwarden..."
               openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$TMPDIR/vw_rsa_key.pem" 2>/dev/null
               openssl pkey -in "$TMPDIR/vw_rsa_key.pem" -pubout -out "$TMPDIR/vw_rsa_key.pub.pem" 2>/dev/null
-              FROM_FILE_ARGS="$FROM_FILE_ARGS --from-file=vw_rsa_key.pem=$TMPDIR/vw_rsa_key.pem --from-file=vw_rsa_key.pub.pem=$TMPDIR/vw_rsa_key.pub.pem"
+              FROM_FILE_ARGS="$FROM_FILE_ARGS --from-file=vw_rsa_key.pub.pem=$TMPDIR/vw_rsa_key.pub.pem"
               {{- end }}
 
               echo "Creating secret {{ $secretName }}..."
@@ -60,6 +63,22 @@ spec:
                 "helm.sh/resource-policy=keep" \
                 "meta.helm.sh/release-name={{ .Release.Name }}" \
                 "meta.helm.sh/release-namespace={{ .Release.Namespace }}"
+
+              {{- if .Values.vaultwarden.enabled }}
+              echo "Creating Vaultwarden signing-key secret {{ include "vaultwarden-masterless.vwKeypairSecretName" . }}..."
+              kubectl create secret generic {{ include "vaultwarden-masterless.vwKeypairSecretName" . }} \
+                --namespace={{ .Release.Namespace }} \
+                --from-file=vw_rsa_key.pem=$TMPDIR/vw_rsa_key.pem \
+                --from-file=vw_rsa_key.pub.pem=$TMPDIR/vw_rsa_key.pub.pem
+              kubectl label secret {{ include "vaultwarden-masterless.vwKeypairSecretName" . }} \
+                --namespace={{ .Release.Namespace }} \
+                app.kubernetes.io/managed-by=Helm
+              kubectl annotate secret {{ include "vaultwarden-masterless.vwKeypairSecretName" . }} \
+                --namespace={{ .Release.Namespace }} \
+                "helm.sh/resource-policy=keep" \
+                "meta.helm.sh/release-name={{ .Release.Name }}" \
+                "meta.helm.sh/release-namespace={{ .Release.Namespace }}"
+              {{- end }}
               echo "RSA keys created successfully"
   backoffLimit: 3
 ---

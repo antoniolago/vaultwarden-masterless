@@ -73,6 +73,34 @@ The secret named by `vaultwardenRsaPublicKey.existingSecret` must contain
 supplies the proxy's own `rsa_private.pem` / `rsa_public.pem`; leave it empty and
 the chart generates them once and keeps them for the life of the release.
 
+## RSA key separation (proxy vs bundled Vaultwarden)
+
+With `vaultwarden.enabled=true` the chart keeps two secrets with **different
+trust boundaries**:
+
+| Secret | Keys | Mounted by |
+|---|---|---|
+| `<fullname>-rsa` | proxy `rsa_private.pem` / `rsa_public.pem` + Vaultwarden **public** key (`vw_rsa_key.pub.pem`) | proxy pod only (`items:` allowlist — the proxy pod never mounts a Vaultwarden private key) |
+| `<fullname>-vw-keypair` | Vaultwarden signing keypair `vw_rsa_key.pem` / `vw_rsa_key.pub.pem` | Vaultwarden pod init container only (`items:` `vw_rsa_key.pem`) |
+
+A compromise of the internet-facing proxy pod therefore does not hand over the
+Vaultwarden JWT signing key; `/user-keys` still trusts Vaultwarden-signed access
+tokens, so keep this split in place when reviewing the threat model.
+
+Upgrading from a release that stored all four keys in `<fullname>-rsa`: the
+`pre-upgrade` Helm hook (`<fullname>-key-split`) runs before the new pods start,
+copies `vw_rsa_key.pem` + `vw_rsa_key.pub.pem` into `<fullname>-vw-keypair`
+(refusing to overwrite a different existing key), and removes `vw_rsa_key.pem`
+from `<fullname>-rsa`. The proxy pod mounts the allowlist above regardless, so
+even a partially migrated Secret never exposes the private key in the proxy.
+The hook is skipped when `rsaKeys.existingSecret` or `rsaKeys.privateKey` is
+set (user-managed proxy keys). Verify after upgrading:
+
+```bash
+kubectl -n <ns> get secret <fullname>-rsa -o jsonpath='{range .data}{@}{"\n"}{end}' |   jq -r 'keys[]'   # expect rsa_private.pem, rsa_public.pem, vw_rsa_key.pub.pem
+kubectl -n <ns> get secret <fullname>-vw-keypair -o jsonpath='{.data}' | jq 'keys'
+```
+
 ## Examples
 
 Ready-to-copy manifests live in [`../examples/`](../examples/): the whole stack —

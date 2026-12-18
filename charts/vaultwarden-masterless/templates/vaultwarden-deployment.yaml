@@ -127,6 +127,10 @@ spec:
           emptyDir: {}
           {{- end }}
         - name: rsa-keys
+          # Only the Vaultwarden pod reads its JWT signing private key.
           secret:
-            secretName: {{ include "vaultwarden-masterless.rsaSecretName" . }}
+            secretName: {{ include "vaultwarden-masterless.vwKeypairSecretName" . }}
+            items:
+              - key: vw_rsa_key.pem
+                path: vw_rsa_key.pem
 {{- end }}
