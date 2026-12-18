@@ -154,7 +154,13 @@ pub async fn get_user_key(
     req: HttpRequest,
     state: web::Data<AppState>,
 ) -> AppResult<HttpResponse> {
-    let user = auth::authenticate_request(&req, &state.vw_decoding_key, &state.config).await?;
+    let user = auth::authenticate_active_request(
+        &req,
+        &state.vw_decoding_key,
+        &state.config,
+        state.vw_db.as_deref(),
+    )
+    .await?;
 
     let record = state
         .db
@@ -166,7 +172,12 @@ pub async fn get_user_key(
 
     let decrypted_key = state.crypto.unseal_vault_key(&record.encrypted_key)?;
 
-    tracing::info!("Key retrieved for user {}", user.user_id);
+    tracing::info!(
+        "Key retrieved for user {} (device={}, client={})",
+        user.user_id,
+        user.device,
+        user.client_id
+    );
 
     Ok(HttpResponse::Ok()
         .insert_header(("Cache-Control", "no-store, no-cache, must-revalidate"))
@@ -241,7 +252,13 @@ pub async fn post_user_key(
     state: web::Data<AppState>,
     body: web::Json<KeyEnrollPayload>,
 ) -> AppResult<HttpResponse> {
-    let user = auth::authenticate_request(&req, &state.vw_decoding_key, &state.config).await?;
+    let user = auth::authenticate_active_request(
+        &req,
+        &state.vw_decoding_key,
+        &state.config,
+        state.vw_db.as_deref(),
+    )
+    .await?;
 
     if let Some(record) = state.db.get_user_key(&user.user_id)? {
         // The stored key is the one that encrypts everything this account has.
@@ -325,7 +342,13 @@ pub async fn put_user_key(
     state: web::Data<AppState>,
     body: web::Json<KeyEnrollPayload>,
 ) -> AppResult<HttpResponse> {
-    let user = auth::authenticate_request(&req, &state.vw_decoding_key, &state.config).await?;
+    let user = auth::authenticate_active_request(
+        &req,
+        &state.vw_decoding_key,
+        &state.config,
+        state.vw_db.as_deref(),
+    )
+    .await?;
 
     // Verify the user has an existing key
     let Some(record) = state.db.get_user_key(&user.user_id)? else {
@@ -368,7 +391,13 @@ pub async fn delete_user_key(
     req: HttpRequest,
     state: web::Data<AppState>,
 ) -> AppResult<HttpResponse> {
-    let user = auth::authenticate_request(&req, &state.vw_decoding_key, &state.config).await?;
+    let user = auth::authenticate_active_request(
+        &req,
+        &state.vw_decoding_key,
+        &state.config,
+        state.vw_db.as_deref(),
+    )
+    .await?;
 
     if !state.config.allow_key_replacement {
         tracing::error!(

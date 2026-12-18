@@ -41,6 +41,13 @@ pub struct KeyRetrievalPayload {
 pub struct AuthenticatedUser {
     pub user_id: Uuid,
     pub email: String,
+    /// Device UUID from the token (`LoginJwtClaims.device`).
+    pub device: String,
+    /// Client that obtained the token (web/desktop/mobile/cli).
+    pub client_id: String,
+    /// User security stamp from the token (`LoginJwtClaims.sstamp`), checked
+    /// against Vaultwarden's users.security_stamp when a DB URL is configured.
+    pub sstamp: String,
 }
 
 /// Compatibility matrix returned by GET /version

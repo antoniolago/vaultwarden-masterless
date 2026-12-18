@@ -186,7 +186,7 @@ pub async fn proxy_handler(
     if path_lower == "/api/sync" {
         if let Some(p) = &state.provisioning {
             if let Ok(user) =
-                crate::auth::authenticate_request(&req, &state.vw_decoding_key, &state.config).await
+                crate::auth::authenticate_active_request(&req, &state.vw_decoding_key, &state.config, state.vw_db.as_deref()).await
             {
                 let email = (!user.email.is_empty()).then(|| user.email.clone());
                 match tokio::time::timeout(
@@ -231,7 +231,7 @@ pub async fn proxy_handler(
         && req.method() == actix_web::http::Method::GET
     {
         use crate::auth;
-        match auth::authenticate_request(&req, &state.vw_decoding_key, &state.config).await {
+        match auth::authenticate_active_request(&req, &state.vw_decoding_key, &state.config, state.vw_db.as_deref()).await {
             Ok(user) => {
                 tracing::info!(
                     "key-connector confirmation-details: authenticated user {} — returning stub response",
@@ -257,7 +257,7 @@ pub async fn proxy_handler(
         && req.method() == actix_web::http::Method::POST
     {
         use crate::auth;
-        match auth::authenticate_request(&req, &state.vw_decoding_key, &state.config).await {
+        match auth::authenticate_active_request(&req, &state.vw_decoding_key, &state.config, state.vw_db.as_deref()).await {
             Ok(user) => {
                 tracing::info!(
                     "convert-to-key-connector: user {} converted (stub)",
@@ -599,7 +599,7 @@ async fn handle_set_key_connector_key(
     use crate::auth;
 
     // Authenticate to get the user ID
-    let user = match auth::authenticate_request(req, &state.vw_decoding_key, &state.config).await {
+    let user = match auth::authenticate_active_request(req, &state.vw_decoding_key, &state.config, state.vw_db.as_deref()).await {
         Ok(u) => u,
         Err(e) => {
             tracing::warn!("set-key-connector-key: authentication failed: {e}");
@@ -788,7 +788,7 @@ async fn handle_set_user_key(
     use crate::auth;
 
     // Authenticate the request using the JWT from the Authorization header
-    let user = match auth::authenticate_request(req, &state.vw_decoding_key, &state.config).await {
+    let user = match auth::authenticate_active_request(req, &state.vw_decoding_key, &state.config, state.vw_db.as_deref()).await {
         Ok(u) => u,
         Err(e) => {
             tracing::warn!("set-user-key: authentication failed: {e}");

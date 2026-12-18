@@ -24,6 +24,9 @@ struct VaultwardenClaims {
     client_id: String,
     /// Device UUID the token was issued to.
     device: String,
+    /// User security stamp — Vaultwarden changes it on password/2FA/session
+    /// revocation; checked against the DB when one is configured.
+    sstamp: String,
     /// Not before — validated (future nbf is rejected).
     nbf: u64,
     /// Expiration
@@ -105,6 +108,9 @@ pub fn extract_authenticated_user(
     Ok(AuthenticatedUser {
         user_id,
         email: claims.email.unwrap_or_default(),
+        device: claims.device,
+        client_id: claims.client_id,
+        sstamp: claims.sstamp,
     })
 }
 
@@ -126,6 +132,40 @@ pub async fn authenticate_request(
     extract_authenticated_user(req, vw_decoding_key, &config.vaultwarden_url, config.domain.as_deref())
 }
 
+/// Authenticate and, when Vaultwarden's database is configured, require that
+/// the token still describes an active session: the `device` row must exist
+/// for the user and `users.security_stamp` must equal the token's `sstamp`.
+///
+/// Vaultwarden already enforces this on its own API (`UserHeaders`); checking
+/// it here closes the window where a revoked/logged-out device or a rotated
+/// security stamp still fetched the vault key from `/user-keys` until the JWT
+/// expired.
+pub async fn authenticate_active_request(
+    req: &HttpRequest,
+    vw_decoding_key: &DecodingKey,
+    config: &Config,
+    vw_db: Option<&crate::vwdb::VwDb>,
+) -> AppResult<AuthenticatedUser> {
+    let user = authenticate_request(req, vw_decoding_key, config).await?;
+    if let Some(db) = vw_db {
+        let active = db
+            .session_is_active(&user.user_id.to_string(), &user.device, &user.sstamp)
+            .await?;
+        if !active {
+            tracing::warn!(
+                "Session rejected for user {} (device {}, client {}): device revoked or security stamp changed",
+                user.user_id,
+                user.device,
+                user.client_id
+            );
+            return Err(AppError::AuthError(
+                "Vaultwarden session is no longer active".to_string(),
+            ));
+        }
+    }
+    Ok(user)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,6 +182,7 @@ mod tests {
         scope: Vec<String>,
         client_id: String,
         device: String,
+        sstamp: String,
         nbf: u64,
         exp: u64,
         iss: String,
@@ -156,6 +197,7 @@ mod tests {
             scope: vec!["api".to_string(), "offline_access".to_string()],
             client_id: "web".to_string(),
             device: Uuid::new_v4().to_string(),
+            sstamp: Uuid::new_v4().to_string(),
             nbf: now as u64,
             exp: (now + 3600) as u64,
             iss: iss.to_string(),
