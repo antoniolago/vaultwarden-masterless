@@ -79,6 +79,9 @@ config:
 # If rsaKeys.privateKey and rsaKeys.publicKey are empty, a 4096-bit RSA
 # key pair is auto-generated on first install and stored in a Secret.
 # The auto-generated secret uses helm lookup to persist across upgrades.
+# When the bundled Vaultwarden is enabled, its signing keypair is stored
+# separately in `<fullname>-vw-keypair` (see docs/HELM.md "RSA key separation");
+# the proxy secret only holds the proxy keys and Vaultwarden's public key.
 rsaKeys:
   # Provide PEM-encoded keys to use your own, or leave empty for auto-generation
   privateKey: ""
@@ -137,9 +140,14 @@ securityContext:
   runAsNonRoot: true
   runAsUser: 1000
   allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
 
 podSecurityContext:
   fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
 
 nodeSelector: {}
 tolerations: []

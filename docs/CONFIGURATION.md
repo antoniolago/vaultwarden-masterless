@@ -19,7 +19,7 @@ copy. This page explains what each one decides.
 | `AUTO_SSO_IDENTIFIER` | Identifier used by that redirect | `vaultwarden` |
 | `SSO_EMAIL_HINT` | Tell the page which account it is logging in, so the client reuses the "remember this device" token it already holds. See [SSO_REMEMBER_DEVICE.md](./SSO_REMEMBER_DEVICE.md) | `true` |
 | `MAX_REQUEST_BODY_BYTES` | Hard cap on a buffered request body in bytes. Token and key-enrollment endpoints are capped at 1 MiB separately; requests over the cap get `413`. Raise it if you upload larger attachments to Vaultwarden. | `16777216` (16 MiB) |
-| `VW_DATABASE_URL` | Vaultwarden's database (`sqlite:` path or `postgres://`), read only for the remember hint. Falls back to `PROVISIONING_CONFIG.databaseUrl` | *(empty)* |
+| `VW_DATABASE_URL` | Vaultwarden's database (`sqlite:` path or `postgres://`). Used for the remember hint and to verify that `/user-keys` tokens still reference an active `devices` row and the user's current `security_stamp` (same revocation rule as Vaultwarden's own API). Falls back to `PROVISIONING_CONFIG.databaseUrl` | *(empty)* |
 | `PROVISIONING_CONFIG` | JSON: IdP group → organisation / collection mapping. See [AUTO_SSO_AND_GROUP_PROVISIONING.md](./AUTO_SSO_AND_GROUP_PROVISIONING.md) | *(empty — disabled)* |
 | `DOMAIN` | Public URL, used by the auto-SSO cookie and by `/version` | *(empty)* |
 | `TLS_CERT_FILE` / `TLS_KEY_FILE` | Serve HTTPS directly instead of behind a terminator | *(empty — plain HTTP)* |

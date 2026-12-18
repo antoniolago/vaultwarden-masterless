@@ -117,6 +117,7 @@ async fn main() -> anyhow::Result<()> {
         Some(url) if config.sso_email_hint => match vwdb::VwDb::connect(url).await {
             Ok(db) => {
                 tracing::info!("SSO remember hint ENABLED — /vwml/remember-hint answers for known devices");
+                tracing::info!("Session validation ENABLED — /user-keys requires an active Vaultwarden device and matching security stamp");
                 Some(Arc::new(db))
             }
             Err(e) => {

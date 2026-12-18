@@ -82,6 +82,13 @@ VW RSA public key secret name
 {{- end }}
 
 {{/*
+Vaultwarden signing keypair secret name (private key stays out of the proxy pod)
+*/}}
+{{- define "vaultwarden-masterless.vwKeypairSecretName" -}}
+{{- printf "%s-vw-keypair" (include "vaultwarden-masterless.fullname" .) -}}
+{{- end }}
+
+{{/*
 PVC name
 */}}
 {{- define "vaultwarden-masterless.pvcName" -}}

@@ -33,6 +33,7 @@ spec:
       {{- if .Values.serviceAccount.create }}
       serviceAccountName: {{ include "vaultwarden-masterless.serviceAccountName" . }}
       {{- end }}
+      automountServiceAccountToken: false
       {{- with .Values.podSecurityContext }}
       securityContext:
         {{- toYaml . | nindent 8 }}
@@ -92,10 +93,26 @@ spec:
         - name: rsa
           secret:
             secretName: {{ include "vaultwarden-masterless.rsaSecretName" . }}
+            defaultMode: 288 # 0440: read-only on the mounted key material
+            # Allowlist: even if the Secret still contains Vaultwarden's
+            # signing private key (legacy layout), the proxy pod never mounts it.
+            items:
+              - key: rsa_private.pem
+                path: rsa_private.pem
+              - key: rsa_public.pem
+                path: rsa_public.pem
+              {{- if .Values.vaultwarden.enabled }}
+              - key: vw_rsa_key.pub.pem
+                path: vw_rsa_key.pub.pem
+              {{- end }}
         {{- if not .Values.vaultwarden.enabled }}
         - name: vw-rsa
           secret:
             secretName: {{ include "vaultwarden-masterless.vwRsaSecretName" . }}
+            defaultMode: 288
+            items:
+              - key: rsa_key.pub.pem
+                path: rsa_key.pub.pem
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

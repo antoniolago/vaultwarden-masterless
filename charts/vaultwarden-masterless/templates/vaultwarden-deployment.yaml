@@ -24,8 +24,11 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      automountServiceAccountToken: false
       securityContext:
         fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       initContainers:
         # Copy the pre-generated VW RSA key into VW's data directory.
         # Vaultwarden uses /data/rsa_key.pem — if present, it skips generation.
@@ -127,6 +130,11 @@ spec:
           emptyDir: {}
           {{- end }}
         - name: rsa-keys
+          # Only the Vaultwarden pod reads its JWT signing private key.
           secret:
-            secretName: {{ include "vaultwarden-masterless.rsaSecretName" . }}
+            secretName: {{ include "vaultwarden-masterless.vwKeypairSecretName" . }}
+            defaultMode: 288
+            items:
+              - key: vw_rsa_key.pem
+                path: vw_rsa_key.pem
 {{- end }}

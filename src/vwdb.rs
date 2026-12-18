@@ -348,6 +348,33 @@ impl VwDb {
         }))
     }
 
+    /// Whether a Vaultwarden access token still describes an active session:
+    /// the device belongs to the user and the user's `security_stamp` matches
+    /// the one embedded in the JWT. Mirrors Vaultwarden's `UserHeaders` check.
+    pub async fn session_is_active(
+        &self,
+        user_id: &str,
+        device: &str,
+        sstamp: &str,
+    ) -> AppResult<bool> {
+        let rows = self
+            .query(
+                "SELECT 1 FROM devices d \
+                 JOIN users u ON u.uuid = d.user_uuid \
+                 WHERE lower(d.uuid) = lower(?) \
+                   AND lower(u.uuid) = lower(?) \
+                   AND u.security_stamp = ? \
+                 LIMIT 1",
+                &[
+                    Val::S(device.to_string()),
+                    Val::S(user_id.to_string()),
+                    Val::S(sstamp.to_string()),
+                ],
+            )
+            .await?;
+        Ok(!rows.is_empty())
+    }
+
     /// The account email behind a device that already holds a live 2FA remember
     /// token, or `None`. Only the email leaves this query: the token itself stays
     /// where Vaultwarden keeps it, and only the client that earned it can present
@@ -602,5 +629,43 @@ mod tests {
             VwDb::pg_sql("INSERT INTO t (a,b) VALUES (?,?) AND x = ?"),
             "INSERT INTO t (a,b) VALUES ($1,$2) AND x = $3"
         );
+    }
+
+    #[tokio::test]
+    async fn session_is_active_checks_device_and_security_stamp() {
+        let db = VwDb::connect(":memory:").await.unwrap();
+        db.exec(
+            "CREATE TABLE users (uuid TEXT PRIMARY KEY, security_stamp TEXT NOT NULL)",
+            &[],
+        )
+        .await
+        .unwrap();
+        db.exec(
+            "CREATE TABLE devices (uuid TEXT NOT NULL, user_uuid TEXT NOT NULL)",
+            &[],
+        )
+        .await
+        .unwrap();
+        let uid = "11111111-1111-4111-8111-111111111111";
+        let did = "22222222-2222-4222-8222-222222222222";
+        db.exec(
+            "INSERT INTO users (uuid, security_stamp) VALUES (?, ?)",
+            &[Val::S(uid.into()), Val::S("stamp-1".into())],
+        )
+        .await
+        .unwrap();
+        db.exec(
+            "INSERT INTO devices (uuid, user_uuid) VALUES (?, ?)",
+            &[Val::S(did.into()), Val::S(uid.into())],
+        )
+        .await
+        .unwrap();
+
+        assert!(db.session_is_active(uid, did, "stamp-1").await.unwrap());
+        assert!(!db.session_is_active(uid, did, "stamp-old").await.unwrap());
+        assert!(!db
+            .session_is_active(uid, "33333333-3333-4333-8333-333333333333", "stamp-1")
+            .await
+            .unwrap());
     }
 }
